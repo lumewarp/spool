@@ -64,6 +64,7 @@ tokens:
 | `bind` | `127.0.0.1:8787` | Listen address for HTTP and MCP. |
 | `allowed_hosts` | `localhost`, `127.0.0.1`, `[::1]` | Host headers accepted by the `/mcp` endpoint. Add the host clients use for remote access. |
 | `max_body_bytes` | `16777216` (16 MiB) | Maximum request body for HTTP and MCP. |
+| `ui` | `true` | Serve the read-only web UI at `/ui` (see [Web UI](#web-ui)). |
 | `tokens` | required | Non-empty list of bearer tokens. |
 
 Each token entry has:
@@ -87,11 +88,12 @@ Read and write are independent: a write prefix does not grant read access. Autho
 
 ## REST API
 
-All routes except `GET /healthz` require `Authorization: Bearer <token>`. A missing or unknown token returns `401` (with no `WWW-Authenticate` header); a valid token without permission returns `403`. Request bodies and responses are raw bytes unless noted.
+All routes except `GET /healthz` and the static web UI assets (`/ui`, `/ui/`, `/ui/app.js`, `/ui/app.css`, `/ui/preview.js`, `/ui/icon.svg`, served only when `ui` is `true`) require `Authorization: Bearer <token>`. A missing or unknown token returns `401` (with no `WWW-Authenticate` header); a valid token without permission returns `403`. Request bodies and responses are raw bytes unless noted.
 
 | Method and path | Headers / body | Success | Errors |
 | --- | --- | --- | --- |
 | `GET /healthz` | none (unauthenticated) | `200` | — |
+| `GET /ui` | none (unauthenticated static page; `ui: false` disables it) | `200` HTML | — |
 | `GET /o?prefix=` | optional `prefix` (default `""`) | `200` JSON `[{key, etag, updated_at, frontmatter}]`, sorted by key, filtered to readable keys | `401` |
 | `GET /o/{key}`, `HEAD /o/{key}` | optional `If-None-Match: "<etag>"` or `*` | `200` with quoted `ETag` (HEAD has no body); `304` with `ETag` when `If-None-Match` matches | `404` absent, `403` unreadable, `400` bad key/header, `401` |
 | `PUT /o/{key}` | raw body; `If-Match: "<etag>"` (or a list, or `*`) and/or `If-None-Match: *`, not both | `201` created, `200` updated, with quoted `ETag` | `412` precondition failed (current `ETag` and body only when the key exists and the caller can read it), `409` key conflict (ancestor or descendant key exists), `403`, `422` bad frontmatter, `400` bad key/header, `401` |
@@ -119,6 +121,12 @@ Every event is `{seq, key, etag, op, at}` with `op` either `put` or `delete` (`e
 - **Cursor:** pass the last `cursor` (or last event `seq`) as the next `since` to receive events with `seq > since`. Without `since`, the server uses `Last-Event-ID` if present; with neither, the stream or poll starts at the current tip and returns only new events. An invalid `Last-Event-ID` returns `400`.
 - The server subscribes before replaying from disk, so no event is missed between replay and live delivery, and events are delivered at least once in `seq` order. The full `events.log` is kept; there is no retention or compaction.
 - Permission is checked on the requested `prefix` (must be within a readable subtree, otherwise `403`) **and** each delivered event is filtered on path-segment boundaries against both `prefix` and the caller's read permissions, so keys outside readable subtrees are never leaked. A token scoped to `proj` (or `proj/`) must subscribe with `prefix=proj` or `prefix=proj/` (an empty prefix requires read access to everything).
+
+## Web UI
+
+When `ui` is `true` (the default), `GET /ui` serves a read-only workbench embedded in the binary: a collapsible folder-tree explorer (filtered by key prefix), a document editor with **Preview** and **Source** tabs (rendering Markdown with frontmatter, a colored, foldable JSON tree, images, plain text, and binary/hex views), and a records panel showing the selected document's reflog history alongside the live event stream. The page itself is static and unauthenticated; it asks for a bearer token, keeps it in the tab's `sessionStorage`, and calls the REST API with it, so it sees exactly what that token can read. It only issues `GET` requests.
+
+Events use the JSON long-poll (`wait=30`) rather than SSE, because the browser `EventSource` API cannot send an `Authorization` header. A token without read access to every key must enter a readable event prefix (otherwise `/events` returns `403`). The page is served with a strict `Content-Security-Policy` (same-origin scripts and styles only, `img-src 'self' blob:` for client-side image previews, no `'unsafe-inline'`, no framing), and all document content is built via safe DOM APIs without `innerHTML`.
 
 ## MCP
 

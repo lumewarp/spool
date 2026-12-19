@@ -23,6 +23,7 @@ async fn spawn_server() -> TestServer {
         bind: "127.0.0.1:0".into(),
         allowed_hosts: default_allowed_hosts(),
         max_body_bytes: 16 * 1024 * 1024,
+        ui: true,
         tokens: vec![
             ResolvedToken {
                 name: "admin".into(),
@@ -473,6 +474,7 @@ async fn events_poll_and_watch_receive_writes_and_recover_from_transport_errors(
         bind: reserved_addr.to_string(),
         allowed_hosts: default_allowed_hosts(),
         max_body_bytes: 16 * 1024 * 1024,
+        ui: true,
         tokens: vec![ResolvedToken {
             name: "admin".into(),
             secret: "tok-admin-secret".into(),

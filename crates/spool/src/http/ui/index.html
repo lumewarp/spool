@@ -1,0 +1,97 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="referrer" content="no-referrer">
+<title>spool</title>
+<link rel="icon" type="image/svg+xml" href="/ui/icon.svg">
+<link rel="stylesheet" href="/ui/app.css">
+<script src="/ui/preview.js" defer></script>
+<script src="/ui/app.js" defer></script>
+</head>
+<body>
+<header class="topbar">
+  <h1><img class="brand-icon" src="/ui/icon.svg" alt="" width="20" height="20">spool</h1>
+  <span id="whoami" class="muted"></span>
+  <button id="logout" type="button" hidden>Sign out</button>
+</header>
+
+<section id="login" hidden>
+  <h2>Sign in</h2>
+  <p class="muted">Paste a bearer token from your spool configuration. It is kept in this tab's session storage only and sent as an <code>Authorization</code> header to this server. This page is read-only.</p>
+  <div class="row">
+    <input id="token" type="password" autocomplete="off" spellcheck="false" placeholder="token">
+    <button id="login-btn" type="button">Open</button>
+  </div>
+  <p id="login-error" class="error" role="alert"></p>
+</section>
+
+<main id="app" hidden>
+  <aside id="explorer" class="pane pane-explorer" aria-label="Explorer">
+    <div class="pane-header">
+      <span class="pane-title">EXPLORER</span>
+    </div>
+    <div class="explorer-toolbar row">
+      <input id="prefix" type="search" spellcheck="false" placeholder="prefix filter…" aria-label="Key prefix filter">
+      <button id="refresh" type="button" title="Reload list">Reload</button>
+    </div>
+    <div class="explorer-tree-wrap">
+      <ul id="tree" class="tree" role="tree" aria-label="Documents"></ul>
+    </div>
+    <div class="explorer-footer">
+      <span id="list-status" class="muted"></span>
+    </div>
+  </aside>
+
+  <section id="editor" class="pane pane-editor" aria-label="Editor">
+    <div id="doc-empty" class="editor-empty">
+      <p class="muted">Select a document from the explorer.</p>
+    </div>
+
+    <div id="doc-view" class="editor-view" hidden>
+      <div class="editor-header">
+        <nav id="doc-breadcrumb" class="breadcrumb" aria-label="Document path"></nav>
+        <div class="tabs" role="tablist" aria-label="Document view">
+          <button id="tab-preview" class="tab" type="button" role="tab" aria-selected="true" aria-controls="doc-preview">Preview</button>
+          <button id="tab-source" class="tab" type="button" role="tab" aria-selected="false" aria-controls="doc-source">Source</button>
+        </div>
+      </div>
+      <div id="doc-meta" class="doc-meta"></div>
+      <div id="doc-body" class="editor-body">
+        <div id="doc-state" class="doc-state" hidden></div>
+        <div id="doc-preview" class="doc-panel" role="tabpanel" aria-labelledby="tab-preview"></div>
+        <div id="doc-source" class="doc-panel" role="tabpanel" aria-labelledby="tab-source" hidden></div>
+      </div>
+    </div>
+  </section>
+
+  <aside id="records" class="pane pane-records" aria-label="Records">
+    <details id="history-section" class="records-section" open>
+      <summary class="records-summary">
+        <span class="records-title">History</span>
+        <span id="history-count" class="count-badge"></span>
+      </summary>
+      <div class="records-body">
+        <p id="history-empty" class="muted records-empty">Select a document to view history.</p>
+        <ol id="doc-history" class="records-list"></ol>
+      </div>
+    </details>
+
+    <details id="events-section" class="records-section" open>
+      <summary class="records-summary">
+        <span class="records-title">Events</span>
+      </summary>
+      <div class="records-body">
+        <div class="row">
+          <input id="events-prefix" type="search" spellcheck="false" placeholder="event prefix" aria-label="Event prefix">
+          <button id="events-toggle" type="button">Watch</button>
+        </div>
+        <p id="events-status" class="muted records-status">Not watching.</p>
+        <ol id="events-list" class="records-list" reversed></ol>
+      </div>
+    </details>
+  </aside>
+</main>
+</body>
+</html>

@@ -2,6 +2,7 @@
 
 mod etag;
 mod events;
+mod ui;
 
 use std::sync::Arc;
 
@@ -28,8 +29,9 @@ pub struct AppState {
 
 /// Build the complete `spool` HTTP router.
 ///
-/// `/healthz` is unauthenticated. All other endpoints require a valid Bearer
-/// token via [`auth::require_auth`].
+/// `/healthz` and the static read-only UI under `/ui` (when `config.ui` is set)
+/// are unauthenticated. All other endpoints require a valid Bearer token via
+/// [`auth::require_auth`].
 pub fn router(state: AppState) -> Router {
     let mcp_service = crate::mcp::service(state.store.clone(), &state.config);
 
@@ -53,10 +55,11 @@ pub fn router(state: AppState) -> Router {
             auth::require_auth,
         ));
 
-    Router::new()
-        .route("/healthz", get(healthz))
-        .merge(authed)
-        .with_state(state)
+    let mut app = Router::new().route("/healthz", get(healthz));
+    if state.config.ui {
+        app = app.merge(ui::routes());
+    }
+    app.merge(authed).with_state(state)
 }
 
 async fn healthz() -> StatusCode {

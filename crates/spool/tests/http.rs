@@ -25,6 +25,7 @@ async fn spawn_server() -> TestServer {
         bind: "127.0.0.1:0".into(),
         allowed_hosts: default_allowed_hosts(),
         max_body_bytes: 16 * 1024 * 1024,
+        ui: true,
         tokens: vec![
             ResolvedToken {
                 name: "admin".into(),
@@ -933,4 +934,86 @@ async fn key_conflict_returns_409() {
         .await
         .unwrap();
     assert_eq!(resp.status(), StatusCode::CONFLICT);
+}
+
+#[tokio::test]
+async fn ui_is_served_without_auth_with_security_headers() {
+    let srv = spawn_server().await;
+
+    for (path, ctype) in [
+        ("/ui", "text/html"),
+        ("/ui/", "text/html"),
+        ("/ui/preview.js", "text/javascript"),
+        ("/ui/app.js", "text/javascript"),
+        ("/ui/app.css", "text/css"),
+        ("/ui/icon.svg", "image/svg+xml"),
+    ] {
+        let resp = srv
+            .client
+            .get(format!("{}{path}", srv.base_url))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK, "{path}");
+        let headers = resp.headers();
+        assert!(
+            headers["content-type"].to_str().unwrap().starts_with(ctype),
+            "{path}"
+        );
+        let csp = headers["content-security-policy"].to_str().unwrap();
+        assert!(csp.contains("script-src 'self'"), "{path}");
+        assert!(csp.contains("img-src 'self' blob:"), "{path}");
+        assert!(!csp.contains("unsafe-inline"), "{path}");
+        assert!(csp.contains("frame-ancestors 'none'"), "{path}");
+        assert_eq!(headers["x-content-type-options"], "nosniff");
+    }
+
+    // The UI does not open the API: data routes still need a token.
+    let resp = srv
+        .client
+        .get(format!("{}/o", srv.base_url))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
+async fn ui_can_be_disabled() {
+    let dir = TempDir::new().unwrap();
+    let config = Arc::new(Config {
+        data_dir: dir.path().to_path_buf(),
+        bind: "127.0.0.1:0".into(),
+        allowed_hosts: default_allowed_hosts(),
+        max_body_bytes: 1024,
+        ui: false,
+        tokens: vec![ResolvedToken {
+            name: "admin".into(),
+            secret: "tok-admin".into(),
+            read: vec!["".into()],
+            write: vec!["".into()],
+        }],
+    });
+    let store = Store::open(dir.path()).unwrap();
+    let app = router(AppState { store, config });
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr: SocketAddr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    // Without the UI routes, /ui falls through to the authenticated router.
+    let resp = Client::new()
+        .get(format!("http://{addr}/ui"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+    let resp = Client::new()
+        .get(format!("http://{addr}/ui"))
+        .bearer_auth("tok-admin")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::NOT_FOUND);
 }

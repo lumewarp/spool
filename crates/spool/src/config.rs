@@ -31,6 +31,10 @@ fn default_max_body_bytes() -> usize {
     DEFAULT_MAX_BODY_BYTES
 }
 
+fn default_ui() -> bool {
+    true
+}
+
 /// Errors returned when loading or validating [`Config`].
 #[derive(Debug, Error)]
 pub enum ConfigError {
@@ -56,6 +60,8 @@ struct RawConfig {
     allowed_hosts: Vec<String>,
     #[serde(default = "default_max_body_bytes")]
     max_body_bytes: usize,
+    #[serde(default = "default_ui")]
+    ui: bool,
     tokens: Vec<RawTokenConfig>,
 }
 
@@ -99,6 +105,8 @@ pub struct Config {
     pub bind: String,
     pub allowed_hosts: Vec<String>,
     pub max_body_bytes: usize,
+    /// Serve the static read-only web UI at `/ui` (default `true`).
+    pub ui: bool,
     pub tokens: Vec<ResolvedToken>,
 }
 
@@ -214,6 +222,7 @@ impl Config {
             bind: raw.bind,
             allowed_hosts: raw.allowed_hosts,
             max_body_bytes: raw.max_body_bytes,
+            ui: raw.ui,
             tokens,
         })
     }
@@ -255,6 +264,7 @@ tokens:
         assert_eq!(cfg.bind, DEFAULT_BIND);
         assert_eq!(cfg.max_body_bytes, DEFAULT_MAX_BODY_BYTES);
         assert_eq!(cfg.allowed_hosts, default_allowed_hosts());
+        assert!(cfg.ui);
         assert_eq!(cfg.tokens.len(), 1);
         assert_eq!(cfg.tokens[0].name, "admin");
         assert_eq!(cfg.tokens[0].secret, "secret-123");

@@ -27,6 +27,7 @@ async fn spawn_server() -> TestServer {
         bind: "127.0.0.1:0".into(),
         allowed_hosts: default_allowed_hosts(),
         max_body_bytes: 16 * 1024 * 1024,
+        ui: true,
         tokens: vec![
             ResolvedToken {
                 name: "admin".into(),
