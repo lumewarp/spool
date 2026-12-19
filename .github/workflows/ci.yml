@@ -43,7 +43,7 @@ jobs:
           id="$(docker create spool)"
           docker cp "$id:/spool" ./spool-bin
           docker rm "$id" >/dev/null
-          file ./spool-bin | tee /dev/stderr | grep -q 'statically linked'
+          file ./spool-bin | tee /dev/stderr | grep -Eq 'statically linked|static-pie linked'
       - name: Runs in a glibc image
         run: |
           printf 'FROM spool AS spool\nFROM debian:bookworm-slim\nCOPY --from=spool /spool /usr/local/bin/spool\n' \
