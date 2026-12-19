@@ -1,0 +1,114 @@
+name: images
+
+# Builds and tests the image for amd64 and arm64, each on its own native runner.
+# The release workflow calls this with a version, and only then is it published;
+# every other run is a rehearsal.
+on:
+  push:
+    branches: [main]
+    paths:
+      - "Dockerfile"
+      - ".dockerignore"
+      - "Cargo.lock"
+      - "scripts/test-image.sh"
+      - ".github/workflows/images.yml"
+  pull_request:
+    paths:
+      - "Dockerfile"
+      - ".dockerignore"
+      - "Cargo.lock"
+      - "scripts/test-image.sh"
+      - ".github/workflows/images.yml"
+  workflow_dispatch:
+  workflow_call:
+    inputs:
+      version:
+        description: "Publish the image as this version"
+        type: string
+        required: true
+
+# No `permissions` here: the caller grants `packages: write`, other runs use the
+# repository default.
+concurrency:
+  group: images-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: ${{ inputs.version == '' }}
+
+jobs:
+  image:
+    name: spool (${{ matrix.arch }})
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-latest
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    env:
+      ARCH: ${{ matrix.arch }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build
+        run: docker build -t spool .
+      - name: Test
+        run: scripts/test-image.sh spool
+      - name: Keep the image for publishing
+        if: inputs.version != ''
+        run: docker save spool | zstd -q -o "spool-$ARCH.tar.zst"
+      - uses: actions/upload-artifact@v4
+        if: inputs.version != ''
+        with:
+          name: image-spool-${{ matrix.arch }}
+          path: spool-${{ matrix.arch }}.tar.zst
+          compression-level: 0
+          retention-days: 1
+
+  # One job after all builds, so a release never has only some architectures.
+  publish:
+    needs: image
+    if: inputs.version != ''
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      VERSION: ${{ inputs.version }}
+      REGISTRY: ghcr.io/${{ github.repository_owner }}
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: image-*
+          merge-multiple: true
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
+      - name: Push
+        run: |
+          # A pre-release gets only its own version; X.Y and latest follow stable releases.
+          tags=("$VERSION")
+          [[ "$VERSION" == *-* ]] || tags+=("${VERSION%.*}" latest)
+          # ghcr.io refuses the rest of the push that creates a package; the next one works.
+          retry() { "$@" || { sleep 10; "$@"; }; }
+          name=spool
+          # Push each architecture by digest, then point every tag at one index
+          # that lists them all.
+          sources=()
+          for archive in "$name"-{amd64,arm64}.tar.zst; do
+            if [[ ! -f "$archive" ]]; then
+              echo "::error::no image archive $archive"
+              exit 1
+            fi
+            docker rmi -f "$name" >/dev/null 2>&1 || true
+            zstd -dc "$archive" | docker load -q
+            docker tag "$name" "$REGISTRY/$name:$VERSION"
+            retry docker push -q "$REGISTRY/$name:$VERSION"
+            digest="$(docker image inspect --format '{{range .RepoDigests}}{{println .}}{{end}}' \
+              "$REGISTRY/$name:$VERSION" | grep -m1 "^$REGISTRY/$name@")"
+            sources+=("$digest")
+          done
+          refs=()
+          for tag in "${tags[@]}"; do refs+=(-t "$REGISTRY/$name:$tag"); done
+          retry docker buildx imagetools create "${refs[@]}" "${sources[@]}"
+          docker buildx imagetools inspect "$REGISTRY/$name:$VERSION"

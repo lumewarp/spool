@@ -10,7 +10,11 @@ use tokio::net::TcpListener;
 use tracing_subscriber::EnvFilter;
 
 #[derive(Debug, Parser)]
-#[command(name = "spool", about = "Content-addressed document store server")]
+#[command(
+    name = "spool",
+    version,
+    about = "Content-addressed document store server"
+)]
 struct Cli {
     #[command(subcommand)]
     command: Commands,
