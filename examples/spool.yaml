@@ -1,0 +1,26 @@
+# Example configuration for `spool serve --config spool.yaml`
+
+data_dir: ./data
+bind: 127.0.0.1:8787
+max_body_bytes: 16777216
+allowed_hosts:
+  - localhost
+  - 127.0.0.1
+  - "[::1]"
+
+tokens:
+  # Admin token loaded from an environment variable (recommended).
+  - name: admin
+    token_env: SPOOL_ADMIN_TOKEN
+    read:
+      - ""
+    write:
+      - ""
+
+  # Scoped worker token with prefix-restricted read/write access.
+  - name: bridge-omh
+    token_env: SPOOL_BRIDGE_TOKEN
+    read:
+      - "projects/omh/"
+    write:
+      - "projects/omh/batches/"
