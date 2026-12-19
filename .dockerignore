@@ -1,0 +1,7 @@
+.git
+.gitignore
+.omh
+target
+data
+.DS_Store
+.env
