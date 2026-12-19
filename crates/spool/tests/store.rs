@@ -223,7 +223,7 @@ async fn bad_frontmatter_rejected_and_not_written() {
     assert!(matches!(err, StoreError::Frontmatter(_)));
     assert_eq!(store.get("bad.md").await.unwrap(), None);
     assert_eq!(store.tip_seq(), 0);
-    assert!(store.list("").is_empty());
+    assert!(store.list("").unwrap().is_empty());
 
     // Valid frontmatter populates list summary with top-level scalars only.
     store
@@ -235,7 +235,7 @@ async fn bad_frontmatter_rejected_and_not_written() {
         .await
         .unwrap();
 
-    let entries = store.list("");
+    let entries = store.list("").unwrap();
     assert_eq!(entries.len(), 1);
     assert_eq!(entries[0].key, "good.md");
     assert_eq!(
@@ -277,7 +277,7 @@ async fn delete_history_and_restore() {
         .await
         .unwrap();
     assert_eq!(store.get("a/b.md").await.unwrap(), None);
-    assert!(store.list("a/").is_empty());
+    assert!(store.list("a/").unwrap().is_empty());
 
     // History contains put(e1), put(e2), delete(None).
     let hist = store.history("a/b.md").await.unwrap();
@@ -328,7 +328,7 @@ async fn reopen_rebuilds_index_and_continues_seq() {
     let store = Store::open(&path).unwrap();
     assert_eq!(store.tip_seq(), 4);
 
-    let listed = store.list("p/");
+    let listed = store.list("p/").unwrap();
     assert_eq!(listed.len(), 2);
     assert_eq!(listed[0].key, "p/a.md");
     assert_eq!(listed[0].etag, e_a);
@@ -446,4 +446,181 @@ async fn events_after_prefix_append_log_and_watch() {
     let after_2 = store.events_after(2, "proj/").await.unwrap();
     assert_eq!(after_2.len(), 1);
     assert_eq!(after_2[0].seq, 4);
+}
+
+#[tokio::test]
+async fn events_log_unterminated_valid_json_recovers_and_continues() {
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().to_path_buf();
+
+    // Write one event, then strip its trailing '\n' (H1 repro).
+    {
+        let store = Store::open(&path).unwrap();
+        store.put("a.md", b"one", Precondition::None).await.unwrap();
+        assert_eq!(store.tip_seq(), 1);
+    }
+
+    let events_path = path.join("events.log");
+    let raw = std::fs::read(&events_path).unwrap();
+    assert!(raw.ends_with(b"\n"));
+    std::fs::write(&events_path, &raw[..raw.len() - 1]).unwrap();
+
+    // Reopen repairs the missing newline; subsequent append starts on a new line at seq 2.
+    {
+        let store = Store::open(&path).unwrap();
+        assert_eq!(store.tip_seq(), 1);
+        store.put("b.md", b"two", Precondition::None).await.unwrap();
+        assert_eq!(store.tip_seq(), 2);
+    }
+
+    // Reopen again and verify both events survived and seq continues cleanly.
+    let store = Store::open(&path).unwrap();
+    assert_eq!(store.tip_seq(), 2);
+    let events = store.events_after(0, "").await.unwrap();
+    assert_eq!(events.len(), 2);
+    assert_eq!(events[0].seq, 1);
+    assert_eq!(events[0].key, "a.md");
+    assert_eq!(events[1].seq, 2);
+    assert_eq!(events[1].key, "b.md");
+
+    store
+        .put("c.md", b"three", Precondition::None)
+        .await
+        .unwrap();
+    assert_eq!(store.tip_seq(), 3);
+}
+
+#[tokio::test]
+async fn dot_tmp_keys_survive_reopen() {
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().to_path_buf();
+
+    let (e1, e2);
+    {
+        let store = Store::open(&path).unwrap();
+        e1 = store
+            .put(".tmp.legit", b"top-level", Precondition::None)
+            .await
+            .unwrap();
+        e2 = store
+            .put("dir/.tmp.nested/doc.md", b"nested", Precondition::None)
+            .await
+            .unwrap();
+    }
+
+    let store = Store::open(&path).unwrap();
+    assert_eq!(
+        store.get(".tmp.legit").await.unwrap(),
+        Some((b"top-level".to_vec(), e1.clone()))
+    );
+    assert_eq!(
+        store.get("dir/.tmp.nested/doc.md").await.unwrap(),
+        Some((b"nested".to_vec(), e2.clone()))
+    );
+
+    let keys: Vec<String> = store.list("").unwrap().into_iter().map(|e| e.key).collect();
+    assert_eq!(keys, vec![".tmp.legit", "dir/.tmp.nested/doc.md"]);
+}
+
+#[tokio::test]
+async fn segment_length_limit_and_key_conflicts() {
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().to_path_buf();
+
+    let store = Store::open(&path).unwrap();
+
+    // 255-byte segment is allowed; 256-byte segment is rejected.
+    let ok_seg = "a".repeat(255);
+    let too_long_seg = "a".repeat(256);
+    store
+        .put(&ok_seg, b"fits", Precondition::None)
+        .await
+        .unwrap();
+    let err = store
+        .put(&too_long_seg, b"nope", Precondition::None)
+        .await
+        .unwrap_err();
+    assert!(matches!(err, StoreError::InvalidKey(_)));
+
+    // File -> child dir collision (`a` then `a/b`) returns KeyConflict.
+    store.put("a", b"parent", Precondition::None).await.unwrap();
+    let tip_before = store.tip_seq();
+    let err = store
+        .put("a/b", b"child", Precondition::None)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, StoreError::KeyConflict(_)),
+        "expected KeyConflict, got {err:?}"
+    );
+    assert_eq!(store.tip_seq(), tip_before);
+    assert_eq!(store.get("a").await.unwrap().unwrap().0, b"parent");
+
+    // Dir -> file collision (`x/y` then `x`) returns KeyConflict.
+    store
+        .put("x/y", b"child", Precondition::None)
+        .await
+        .unwrap();
+    let tip_before = store.tip_seq();
+    let err = store
+        .put("x", b"parent", Precondition::None)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, StoreError::KeyConflict(_)),
+        "expected KeyConflict, got {err:?}"
+    );
+    assert_eq!(store.tip_seq(), tip_before);
+    assert_eq!(store.get("x/y").await.unwrap().unwrap().0, b"child");
+
+    // Deleted key still occupies refs/<key> with a tombstone, so child key conflicts cleanly.
+    store.put("d", b"temp", Precondition::None).await.unwrap();
+    store.delete("d", Precondition::None).await.unwrap();
+    let err = store
+        .put("d/sub", b"child", Precondition::None)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, StoreError::KeyConflict(_)),
+        "expected KeyConflict after tombstone, got {err:?}"
+    );
+}
+
+#[tokio::test]
+async fn reopen_reconciles_stale_ref_and_truncated_reflog_from_events() {
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().to_path_buf();
+
+    let (e1, e2);
+    {
+        let store = Store::open(&path).unwrap();
+        e1 = store
+            .put("doc.md", b"v1", Precondition::None)
+            .await
+            .unwrap();
+        e2 = store
+            .put("doc.md", b"v2", Precondition::None)
+            .await
+            .unwrap();
+    }
+
+    // Simulate a crash after events.log synced seq 2: revert ref to e1 and corrupt/truncate reflog.
+    std::fs::write(path.join("refs/doc.md"), format!("{e1}\n")).unwrap();
+    let reflog_p = path.join("reflog/doc.md");
+    let reflog_raw = std::fs::read_to_string(&reflog_p).unwrap();
+    let first_line = reflog_raw.lines().next().unwrap();
+    std::fs::write(&reflog_p, format!("{first_line}\n2 partial")).unwrap();
+
+    let store = Store::open(&path).unwrap();
+    assert_eq!(store.tip_seq(), 2);
+    let (bytes, etag) = store.get("doc.md").await.unwrap().unwrap();
+    assert_eq!(bytes, b"v2");
+    assert_eq!(etag, e2);
+
+    let hist = store.history("doc.md").await.unwrap();
+    assert_eq!(hist.len(), 2);
+    assert_eq!(hist[0].seq, 1);
+    assert_eq!(hist[0].etag.as_ref(), Some(&e1));
+    assert_eq!(hist[1].seq, 2);
+    assert_eq!(hist[1].etag.as_ref(), Some(&e2));
 }

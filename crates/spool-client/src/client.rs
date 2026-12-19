@@ -475,6 +475,12 @@ async fn map_error(resp: reqwest::Response, is_str_replace: bool) -> Error {
             Error::Conflict { current }
         }
         StatusCode::CONFLICT if is_str_replace => {
+            if body.trim().is_empty() {
+                return Error::Http {
+                    status: status.as_u16(),
+                    body,
+                };
+            }
             match serde_json::from_str::<MatchConflictResponse>(&body) {
                 Ok(m) => Error::Match {
                     count: m.count,

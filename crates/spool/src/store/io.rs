@@ -7,15 +7,17 @@ use ulid::Ulid;
 use crate::store::StoreError;
 
 /// Atomically write `data` to `target`:
-/// create_new temp file in the same directory -> write -> sync_all -> rename -> sync parent dir.
-pub fn write_atomic(target: &Path, data: &[u8]) -> Result<(), StoreError> {
+/// create_new temp file in `tmp_dir` (on the same filesystem, outside `refs/`)
+/// -> write -> sync_all -> rename -> sync parent dir.
+pub fn write_atomic(tmp_dir: &Path, target: &Path, data: &[u8]) -> Result<(), StoreError> {
     let parent = target
         .parent()
         .ok_or_else(|| StoreError::Corrupt(format!("path has no parent: {}", target.display())))?;
     fs::create_dir_all(parent)?;
+    fs::create_dir_all(tmp_dir)?;
 
-    let tmp_name = format!(".tmp.{}", Ulid::new());
-    let tmp_path = parent.join(tmp_name);
+    let tmp_name = format!("tmp.{}", Ulid::new());
+    let tmp_path = tmp_dir.join(tmp_name);
 
     let write_res = (|| -> Result<(), std::io::Error> {
         let mut f = OpenOptions::new()
@@ -42,13 +44,18 @@ pub fn write_atomic(target: &Path, data: &[u8]) -> Result<(), StoreError> {
 }
 
 /// Append a single record to `path` with `write_all` + `sync_all`.
+/// Syncs the parent directory when `path` is newly created.
 pub fn append_line(path: &Path, line: &[u8]) -> Result<(), StoreError> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }
+    let existed = path.exists();
     let mut f = OpenOptions::new().create(true).append(true).open(path)?;
     f.write_all(line)?;
     f.sync_all()?;
+    if !existed && let Some(parent) = path.parent() {
+        sync_dir(parent)?;
+    }
     Ok(())
 }
 

@@ -198,11 +198,14 @@ impl Config {
                 }
             };
 
+            let read = normalize_token_prefixes(&entry.name, "read", entry.read)?;
+            let write = normalize_token_prefixes(&entry.name, "write", entry.write)?;
+
             tokens.push(ResolvedToken {
                 name: entry.name,
                 secret,
-                read: entry.read,
-                write: entry.write,
+                read,
+                write,
             });
         }
 
@@ -214,6 +217,23 @@ impl Config {
             tokens,
         })
     }
+}
+
+fn normalize_token_prefixes(
+    token_name: &str,
+    field: &str,
+    prefixes: Vec<String>,
+) -> Result<Vec<String>, ConfigError> {
+    let mut normalized = Vec::with_capacity(prefixes.len());
+    for raw in prefixes {
+        if raw.starts_with('/') {
+            return Err(ConfigError::Validation(format!(
+                "token '{token_name}' {field} prefix '{raw}' must not start with '/'"
+            )));
+        }
+        normalized.push(crate::auth::normalize_prefix(&raw));
+    }
+    Ok(normalized)
 }
 
 #[cfg(test)]
@@ -286,6 +306,45 @@ tokens:
 "#;
         assert!(matches!(
             Config::from_yaml_str(neither),
+            Err(ConfigError::Validation(_))
+        ));
+    }
+
+    #[test]
+    fn normalizes_trailing_slashes_and_rejects_leading_slash_prefixes() {
+        let yaml = r#"
+data_dir: /tmp/spool-data
+tokens:
+  - name: scoped
+    token: tok-1
+    read: ["", "proj/", "a/b//"]
+    write: ["proj/drafts/"]
+"#;
+        let cfg = Config::from_yaml_str(yaml).unwrap();
+        assert_eq!(cfg.tokens[0].read, vec!["", "proj", "a/b"]);
+        assert_eq!(cfg.tokens[0].write, vec!["proj/drafts"]);
+
+        let leading_slash = r#"
+data_dir: /tmp/spool-data
+tokens:
+  - name: bad
+    token: tok-2
+    read: ["/proj"]
+"#;
+        assert!(matches!(
+            Config::from_yaml_str(leading_slash),
+            Err(ConfigError::Validation(_))
+        ));
+
+        let root_slash = r#"
+data_dir: /tmp/spool-data
+tokens:
+  - name: bad
+    token: tok-3
+    write: ["/"]
+"#;
+        assert!(matches!(
+            Config::from_yaml_str(root_slash),
             Err(ConfigError::Validation(_))
         ));
     }

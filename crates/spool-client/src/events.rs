@@ -59,8 +59,8 @@ impl EventStream {
         self
     }
 
-    /// Return the latest cursor seen so far (the last yielded event's `seq`, or the server's tip
-    /// cursor from the last empty poll).
+    /// Return the latest cursor seen so far (the last yielded event's `seq`, or the cursor
+    /// returned from the last empty poll).
     #[must_use]
     pub fn cursor(&self) -> Option<u64> {
         self.cursor

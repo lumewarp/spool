@@ -143,13 +143,16 @@ impl SpoolMcp {
         ctx: RequestContext<RoleServer>,
     ) -> Result<CallToolResult, ErrorData> {
         let caller = extract_caller(&ctx)?;
-        let entries: Vec<_> = self
-            .store
-            .list(&params.prefix)
-            .into_iter()
-            .filter(|e| caller.can_read(&e.key))
-            .collect();
-        Ok(json_success(&entries))
+        match self.store.list(&params.prefix) {
+            Ok(entries) => {
+                let entries: Vec<_> = entries
+                    .into_iter()
+                    .filter(|e| caller.can_read(&e.key))
+                    .collect();
+                Ok(json_success(&entries))
+            }
+            Err(err) => Ok(map_store_tool_error(err, false)),
+        }
     }
 
     #[tool(
@@ -179,7 +182,7 @@ impl SpoolMcp {
                 }))
             }
             Ok(None) => Ok(tool_error(format!("not found: '{}'", params.key))),
-            Err(err) => Ok(map_store_tool_error(err)),
+            Err(err) => Ok(map_store_tool_error(err, true)),
         }
     }
 
@@ -215,7 +218,7 @@ impl SpoolMcp {
             .await
         {
             Ok(etag) => Ok(json_success(&EtagOutput { etag })),
-            Err(err) => Ok(map_store_tool_error(err)),
+            Err(err) => Ok(map_store_tool_error(err, caller.can_read(&params.key))),
         }
     }
 
@@ -242,7 +245,7 @@ impl SpoolMcp {
             .await
         {
             Ok(etag) => Ok(json_success(&EtagOutput { etag })),
-            Err(err) => Ok(map_store_tool_error(err)),
+            Err(err) => Ok(map_store_tool_error(err, caller.can_read(&params.key))),
         }
     }
 
@@ -277,7 +280,7 @@ impl SpoolMcp {
             .await
         {
             Ok(etag) => Ok(json_success(&EtagOutput { etag })),
-            Err(err) => Ok(map_store_tool_error(err)),
+            Err(err) => Ok(map_store_tool_error(err, caller.can_read(&params.key))),
         }
     }
 
@@ -306,7 +309,7 @@ impl SpoolMcp {
 
         match self.store.append_log(dir, params.content.as_bytes()).await {
             Ok((key, etag)) => Ok(json_success(&AppendLogOutput { key, etag })),
-            Err(err) => Ok(map_store_tool_error(err)),
+            Err(err) => Ok(map_store_tool_error(err, caller.can_read(&perm_target))),
         }
     }
 }
@@ -339,11 +342,11 @@ fn tool_error(msg: impl Into<String>) -> CallToolResult {
     CallToolResult::error(vec![ContentBlock::text(msg.into())])
 }
 
-fn map_store_tool_error(err: StoreError) -> CallToolResult {
+fn map_store_tool_error(err: StoreError, can_read: bool) -> CallToolResult {
     match err {
         StoreError::Precondition {
             current: Some((bytes, etag)),
-        } => {
+        } if can_read => {
             let content = String::from_utf8_lossy(&bytes).into_owned();
             let payload = json!({
                 "error": "conflict: precondition failed; inspect current etag and content, merge your changes, and retry with if_match",
@@ -352,7 +355,7 @@ fn map_store_tool_error(err: StoreError) -> CallToolResult {
             });
             tool_error(payload.to_string())
         }
-        StoreError::Precondition { current: None } => {
+        StoreError::Precondition { current: None } if can_read => {
             let payload = json!({
                 "error": "conflict: precondition failed (key does not currently exist)",
                 "etag": null,
@@ -360,10 +363,16 @@ fn map_store_tool_error(err: StoreError) -> CallToolResult {
             });
             tool_error(payload.to_string())
         }
+        StoreError::Precondition { .. } => {
+            let payload = json!({
+                "error": "conflict: precondition failed",
+            });
+            tool_error(payload.to_string())
+        }
         StoreError::Match {
             count,
             current: (bytes, etag),
-        } => {
+        } if can_read => {
             let content = String::from_utf8_lossy(&bytes).into_owned();
             let payload = json!({
                 "error": format!("conflict: expected exactly 1 match for str_replace, found {count}; inspect current etag and content and retry"),
@@ -373,8 +382,15 @@ fn map_store_tool_error(err: StoreError) -> CallToolResult {
             });
             tool_error(payload.to_string())
         }
+        StoreError::Match { .. } => {
+            let payload = json!({
+                "error": "conflict: str_replace match failed",
+            });
+            tool_error(payload.to_string())
+        }
         StoreError::Frontmatter(msg) => tool_error(format!("invalid frontmatter: {msg}")),
         StoreError::InvalidKey(msg) => tool_error(format!("invalid key: {msg}")),
+        StoreError::KeyConflict(msg) => tool_error(format!("key conflict: {msg}")),
         StoreError::InvalidEtag(msg) => tool_error(format!("invalid etag: {msg}")),
         StoreError::NotFound(msg) => tool_error(format!("not found: {msg}")),
         other => tool_error(other.to_string()),

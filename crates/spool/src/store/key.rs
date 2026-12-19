@@ -3,12 +3,15 @@ use crate::store::StoreError;
 /// Maximum allowed byte length of a store key.
 pub const MAX_KEY_LEN: usize = 512;
 
+/// Maximum allowed byte length of a single `/`-separated key segment.
+pub const MAX_SEGMENT_LEN: usize = 255;
+
 /// Validate a store key.
 ///
 /// Rules:
 /// - Non-empty and at most 512 bytes.
 /// - No leading or trailing `/`.
-/// - Segments separated by `/` must be non-empty, not `.` or `..`,
+/// - Segments separated by `/` must be non-empty, at most 255 bytes, not `.` or `..`,
 ///   and contain only ASCII `[A-Za-z0-9._-]`.
 pub fn validate_key(key: &str) -> Result<(), StoreError> {
     if key.is_empty() {
@@ -31,6 +34,12 @@ pub fn validate_key(key: &str) -> Result<(), StoreError> {
             return Err(StoreError::InvalidKey(
                 "key must not contain empty segments".into(),
             ));
+        }
+        if seg.len() > MAX_SEGMENT_LEN {
+            return Err(StoreError::InvalidKey(format!(
+                "segment length {} exceeds maximum {MAX_SEGMENT_LEN}",
+                seg.len()
+            )));
         }
         if seg == "." || seg == ".." {
             return Err(StoreError::InvalidKey(format!(
@@ -56,12 +65,17 @@ mod tests {
 
     #[test]
     fn valid_keys() {
+        let max_seg = "a".repeat(MAX_SEGMENT_LEN);
+        let two_max_segs = format!("{max_seg}/{}", "b".repeat(MAX_SEGMENT_LEN));
         for k in [
             "a",
             "README.md",
+            ".tmp.legit",
             "batches/b-1/drafts/run_01.md",
             "a.b/c-d/e_f",
             "0123/4567",
+            &max_seg,
+            &two_max_segs,
         ] {
             assert!(validate_key(k).is_ok(), "expected valid key: {k}");
         }
@@ -70,9 +84,24 @@ mod tests {
     #[test]
     fn invalid_keys() {
         let too_long = "a".repeat(MAX_KEY_LEN + 1);
+        let seg_too_long = "a".repeat(MAX_SEGMENT_LEN + 1);
+        let nested_seg_too_long = format!("dir/{seg_too_long}");
         for k in [
-            "", "/", "/a", "a/", "a//b", ".", "..", "a/./b", "a/../b", "a/b c", "a/b:c", "a\\b",
+            "",
+            "/",
+            "/a",
+            "a/",
+            "a//b",
+            ".",
+            "..",
+            "a/./b",
+            "a/../b",
+            "a/b c",
+            "a/b:c",
+            "a\\b",
             &too_long,
+            &seg_too_long,
+            &nested_seg_too_long,
         ] {
             assert!(validate_key(k).is_err(), "expected invalid key: {k}");
         }

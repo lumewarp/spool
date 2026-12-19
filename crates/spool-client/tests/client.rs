@@ -36,6 +36,12 @@ async fn spawn_server() -> TestServer {
                 read: vec!["proj/".into()],
                 write: vec!["proj/drafts/".into()],
             },
+            ResolvedToken {
+                name: "write-only".into(),
+                secret: "tok-write-only-secret".into(),
+                read: vec![],
+                write: vec!["proj/".into()],
+            },
         ],
     });
     let store = Store::open(dir.path()).unwrap();
@@ -498,4 +504,66 @@ async fn events_poll_and_watch_receive_writes_and_recover_from_transport_errors(
     assert_eq!(final_cursor, Some(1));
 
     srv_handle.abort();
+}
+
+#[tokio::test]
+async fn event_stream_preserves_cursor_across_empty_polls_and_write_only_conflicts() {
+    let srv = spawn_server().await;
+    let admin = Client::new(&srv.base_url, "tok-admin-secret");
+    let scoped = Client::new(&srv.base_url, "tok-scoped-secret");
+    let write_only = Client::new(&srv.base_url, "tok-write-only-secret");
+
+    // Advance store tip_seq with an unrelated key.
+    admin
+        .put("other/x.md", "unrelated", Precondition::None)
+        .await
+        .unwrap();
+
+    // Empty poll on proj/ must return cursor 0 (not tip_seq 1).
+    let (empty, cur) = scoped
+        .events_poll("proj/", Some(0), Duration::ZERO)
+        .await
+        .unwrap();
+    assert!(empty.is_empty());
+    assert_eq!(cur, 0);
+
+    // EventStream watching proj/ from cursor 0 with wait=0 receives events written
+    // concurrently without skipping any.
+    let mut stream = scoped.watch("proj/", Some(0)).with_wait(Duration::ZERO);
+    let writer = admin.clone();
+    let write_task = tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        writer
+            .put("proj/a.md", "a", Precondition::None)
+            .await
+            .unwrap();
+        writer
+            .put("proj/b.md", "b", Precondition::None)
+            .await
+            .unwrap();
+    });
+
+    let ev1 = tokio::time::timeout(Duration::from_secs(3), stream.next())
+        .await
+        .unwrap()
+        .unwrap();
+    let ev2 = tokio::time::timeout(Duration::from_secs(3), stream.next())
+        .await
+        .unwrap()
+        .unwrap();
+    write_task.await.unwrap();
+
+    assert_eq!(ev1.key, "proj/a.md");
+    assert_eq!(ev2.key, "proj/b.md");
+    assert_eq!(stream.cursor(), Some(ev2.seq));
+
+    // Write-only token receives bare 412 (Conflict { current: None }) and bare 409 (Http { status: 409 }).
+    assert!(matches!(
+        write_only.create("proj/a.md", "overwrite").await,
+        Err(Error::Conflict { current: None })
+    ));
+    assert!(matches!(
+        write_only.str_replace("proj/a.md", "missing", "x", None).await,
+        Err(Error::Http { status: 409, ref body }) if body.is_empty()
+    ));
 }

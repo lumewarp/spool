@@ -10,6 +10,9 @@ pub enum StoreError {
     #[error("invalid key: {0}")]
     InvalidKey(String),
 
+    #[error("key conflict: {0}")]
+    KeyConflict(String),
+
     #[error("invalid etag: {0}")]
     InvalidEtag(String),
 

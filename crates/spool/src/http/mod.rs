@@ -74,13 +74,16 @@ async fn list_objects(
     Extension(caller): Extension<Caller>,
     Query(query): Query<ListQuery>,
 ) -> Response {
-    let entries: Vec<_> = state
-        .store
-        .list(&query.prefix)
-        .into_iter()
-        .filter(|e| caller.can_read(&e.key))
-        .collect();
-    Json(entries).into_response()
+    match state.store.list(&query.prefix) {
+        Ok(entries) => {
+            let entries: Vec<_> = entries
+                .into_iter()
+                .filter(|e| caller.can_read(&e.key))
+                .collect();
+            Json(entries).into_response()
+        }
+        Err(err) => map_store_error(err, false),
+    }
 }
 
 async fn get_object(
@@ -109,7 +112,7 @@ async fn get_object(
             (StatusCode::OK, [(ETAG, etag_hdr)], bytes).into_response()
         }
         Ok(None) => StatusCode::NOT_FOUND.into_response(),
-        Err(err) => map_store_error(err),
+        Err(err) => map_store_error(err, true),
     }
 }
 
@@ -168,7 +171,7 @@ async fn put_object(
             };
             (status, [(ETAG, etag_header_value(&etag))]).into_response()
         }
-        Err(err) => map_store_error(err),
+        Err(err) => map_store_error(err, caller.can_read(&key)),
     }
 }
 
@@ -193,7 +196,7 @@ async fn delete_object(
 
     match state.store.delete(&key, precondition).await {
         Ok(()) => StatusCode::NO_CONTENT.into_response(),
-        Err(err) => map_store_error(err),
+        Err(err) => map_store_error(err, caller.can_read(&key)),
     }
 }
 
@@ -269,19 +272,23 @@ async fn post_object_op(
                     count,
                     current: (bytes, etag),
                 }) => {
-                    let content = String::from_utf8_lossy(&bytes).into_owned();
-                    (
-                        StatusCode::CONFLICT,
-                        [(ETAG, etag_header_value(&etag))],
-                        Json(MatchConflictResponse {
-                            count,
-                            etag,
-                            content,
-                        }),
-                    )
-                        .into_response()
+                    if caller.can_read(&key) {
+                        let content = String::from_utf8_lossy(&bytes).into_owned();
+                        (
+                            StatusCode::CONFLICT,
+                            [(ETAG, etag_header_value(&etag))],
+                            Json(MatchConflictResponse {
+                                count,
+                                etag,
+                                content,
+                            }),
+                        )
+                            .into_response()
+                    } else {
+                        StatusCode::CONFLICT.into_response()
+                    }
                 }
-                Err(err) => map_store_error(err),
+                Err(err) => map_store_error(err, caller.can_read(&key)),
             }
         }
         "restore" => {
@@ -302,7 +309,7 @@ async fn post_object_op(
                     Json(EtagResponse { etag }),
                 )
                     .into_response(),
-                Err(err) => map_store_error(err),
+                Err(err) => map_store_error(err, caller.can_read(&key)),
             }
         }
         other => (StatusCode::BAD_REQUEST, format!("unknown op: '{other}'")).into_response(),
@@ -350,7 +357,7 @@ async fn append_log_inner(state: AppState, caller: Caller, prefix: &str, body: B
             Json(AppendLogResponse { key, etag }),
         )
             .into_response(),
-        Err(err) => map_store_error(err),
+        Err(err) => map_store_error(err, caller.can_read(&perm_target)),
     }
 }
 
@@ -365,7 +372,7 @@ async fn get_history(
 
     match state.store.history(&key).await {
         Ok(entries) => Json(entries).into_response(),
-        Err(err) => map_store_error(err),
+        Err(err) => map_store_error(err, true),
     }
 }
 
@@ -388,23 +395,22 @@ fn etag_header_value(etag: &Etag) -> HeaderValue {
     HeaderValue::from_str(&etag.quoted()).expect("quoted hex ETag is valid ASCII header value")
 }
 
-fn map_store_error(err: StoreError) -> Response {
+fn map_store_error(err: StoreError, can_read: bool) -> Response {
     match err {
         StoreError::Precondition {
             current: Some((bytes, etag)),
-        } => (
+        } if can_read => (
             StatusCode::PRECONDITION_FAILED,
             [(ETAG, etag_header_value(&etag))],
             bytes,
         )
             .into_response(),
-        StoreError::Precondition { current: None } => {
-            StatusCode::PRECONDITION_FAILED.into_response()
-        }
+        StoreError::Precondition { .. } => StatusCode::PRECONDITION_FAILED.into_response(),
         StoreError::Frontmatter(msg) => (StatusCode::UNPROCESSABLE_ENTITY, msg).into_response(),
         StoreError::InvalidKey(msg) | StoreError::InvalidEtag(msg) => {
             (StatusCode::BAD_REQUEST, msg).into_response()
         }
+        StoreError::KeyConflict(msg) => (StatusCode::CONFLICT, msg).into_response(),
         StoreError::InvalidUtf8(e) => {
             (StatusCode::UNPROCESSABLE_ENTITY, e.to_string()).into_response()
         }

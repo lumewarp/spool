@@ -11,7 +11,7 @@ use axum::response::{IntoResponse, Response};
 use serde::{Deserialize, Serialize};
 use tokio::time::Instant;
 
-use crate::auth::Caller;
+use crate::auth::{Caller, prefix_matches};
 use crate::http::AppState;
 use crate::store::{Event, EventOp};
 
@@ -34,12 +34,15 @@ struct LongPollResponse {
 
 /// `GET /events?prefix=&since=&wait=`
 ///
-/// - Requires read permission on `prefix`.
+/// - Requires read permission on `prefix`, and filters delivered events on
+///   path-segment boundaries against both `prefix` and caller read permissions.
 /// - When `wait` is present (clamped to `0..=60` seconds), performs JSON
 ///   long-polling returning `{events, cursor}` immediately if events already
-///   exist after the cursor.
+///   exist after the cursor. When returning no events, `cursor` is always
+///   `initial_cursor` unchanged so concurrent writes are never skipped.
 /// - Otherwise streams Server-Sent Events with `id = seq`, `event = op`,
-///   JSON `data = event`, and 15-second keep-alive.
+///   JSON `data = event`, and 15-second keep-alive. If initial replay fails,
+///   returns `500 Internal Server Error` rather than opening a hanging stream.
 pub async fn get_events(
     State(state): State<AppState>,
     Extension(caller): Extension<Caller>,
@@ -75,7 +78,7 @@ pub async fn get_events(
                 .events_after(initial_cursor, &query.prefix)
                 .await
             {
-                Ok(ev) => ev,
+                Ok(ev) => filter_authorized_events(ev, &caller, &query.prefix),
                 Err(e) => {
                     return (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response();
                 }
@@ -87,10 +90,9 @@ pub async fn get_events(
             }
 
             if clamped == 0 || Instant::now() >= deadline {
-                let cursor = state.store.tip_seq().max(initial_cursor);
                 return Json(LongPollResponse {
                     events: Vec::new(),
-                    cursor,
+                    cursor: initial_cursor,
                 })
                 .into_response();
             }
@@ -98,30 +100,47 @@ pub async fn get_events(
             tokio::select! {
                 changed = rx.changed() => {
                     if changed.is_err() {
-                        let cursor = state.store.tip_seq().max(initial_cursor);
-                        return Json(LongPollResponse { events: Vec::new(), cursor }).into_response();
+                        return Json(LongPollResponse {
+                            events: Vec::new(),
+                            cursor: initial_cursor,
+                        })
+                        .into_response();
                     }
                     let _ = rx.borrow_and_update();
                 }
                 () = tokio::time::sleep_until(deadline) => {
-                    let cursor = state.store.tip_seq().max(initial_cursor);
-                    return Json(LongPollResponse { events: Vec::new(), cursor }).into_response();
+                    return Json(LongPollResponse {
+                        events: Vec::new(),
+                        cursor: initial_cursor,
+                    })
+                    .into_response();
                 }
             }
         }
     }
+
+    // Perform initial replay before opening the SSE stream so replay errors
+    // surface as HTTP 500 instead of a silently hanging stream.
+    let initial_events = match state
+        .store
+        .events_after(initial_cursor, &query.prefix)
+        .await
+    {
+        Ok(ev) => filter_authorized_events(ev, &caller, &query.prefix),
+        Err(e) => {
+            return (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response();
+        }
+    };
 
     let store = state.store.clone();
     let prefix = query.prefix;
     let stream = async_stream::stream! {
         let mut cursor = initial_cursor;
 
-        if let Ok(initial_events) = store.events_after(cursor, &prefix).await {
-            for ev in initial_events {
-                cursor = ev.seq;
-                if let Some(sse) = event_to_sse(&ev) {
-                    yield Ok::<SseEvent, Infallible>(sse);
-                }
+        for ev in initial_events {
+            cursor = ev.seq;
+            if let Some(sse) = event_to_sse(&ev) {
+                yield Ok::<SseEvent, Infallible>(sse);
             }
         }
 
@@ -133,7 +152,7 @@ pub async fn get_events(
 
             match store.events_after(cursor, &prefix).await {
                 Ok(events) => {
-                    for ev in events {
+                    for ev in filter_authorized_events(events, &caller, &prefix) {
                         cursor = ev.seq;
                         if let Some(sse) = event_to_sse(&ev) {
                             yield Ok::<SseEvent, Infallible>(sse);
@@ -151,6 +170,13 @@ pub async fn get_events(
     Sse::new(stream)
         .keep_alive(KeepAlive::new().interval(Duration::from_secs(SSE_KEEP_ALIVE_SECS)))
         .into_response()
+}
+
+fn filter_authorized_events(events: Vec<Event>, caller: &Caller, prefix: &str) -> Vec<Event> {
+    events
+        .into_iter()
+        .filter(|e| caller.can_read(&e.key) && prefix_matches(prefix, &e.key))
+        .collect()
 }
 
 fn event_to_sse(ev: &Event) -> Option<SseEvent> {

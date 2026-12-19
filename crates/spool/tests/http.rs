@@ -38,6 +38,18 @@ async fn spawn_server() -> TestServer {
                 read: vec!["proj/".into()],
                 write: vec!["proj/drafts/".into()],
             },
+            ResolvedToken {
+                name: "write-only".into(),
+                secret: "tok-write-only".into(),
+                read: vec![],
+                write: vec!["proj/".into()],
+            },
+            ResolvedToken {
+                name: "proj-no-slash".into(),
+                secret: "tok-proj".into(),
+                read: vec!["proj".into()],
+                write: vec!["proj".into()],
+            },
         ],
     });
     let store = Store::open(dir.path()).unwrap();
@@ -484,4 +496,441 @@ async fn events_long_poll_and_sse_replay_plus_live_push() {
     .await
     .expect("timed out waiting for live SSE event 2");
     assert!(buf.contains("id: 2"));
+}
+
+#[tokio::test]
+async fn long_poll_empty_never_advances_cursor_and_concurrent_writes_are_not_skipped() {
+    let srv = spawn_server().await;
+
+    // Write unrelated keys to advance store tip_seq to 2.
+    srv.client
+        .put(format!("{}/o/other/a.md", srv.base_url))
+        .bearer_auth("tok-admin")
+        .body("a")
+        .send()
+        .await
+        .unwrap();
+    srv.client
+        .put(format!("{}/o/other/b.md", srv.base_url))
+        .bearer_auth("tok-admin")
+        .body("b")
+        .send()
+        .await
+        .unwrap();
+
+    // Empty long-poll with wait=0 must return initial_cursor (0), NOT tip_seq (2).
+    let lp: Value = srv
+        .client
+        .get(format!(
+            "{}/events?prefix=proj/&since=0&wait=0",
+            srv.base_url
+        ))
+        .bearer_auth("tok-scoped")
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(lp["events"].as_array().unwrap().len(), 0);
+    assert_eq!(lp["cursor"], 0);
+
+    // Empty long-poll that hits deadline (wait=1) must also return initial_cursor (0).
+    let lp_timeout: Value = srv
+        .client
+        .get(format!(
+            "{}/events?prefix=proj/&since=0&wait=1",
+            srv.base_url
+        ))
+        .bearer_auth("tok-scoped")
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(lp_timeout["events"].as_array().unwrap().len(), 0);
+    assert_eq!(lp_timeout["cursor"], 0);
+
+    // Race test: concurrently write 25 keys under proj/ while polling with wait=0.
+    // Every single written key must be delivered without skipping any event.
+    let writer_client = srv.client.clone();
+    let base_url = srv.base_url.clone();
+    let total = 25usize;
+    let writer = tokio::spawn(async move {
+        for i in 0..total {
+            let resp = writer_client
+                .put(format!("{base_url}/o/proj/race-{i:02}.md"))
+                .bearer_auth("tok-admin")
+                .body(format!("payload-{i}"))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::CREATED);
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    });
+
+    let mut cursor: u64 = 0;
+    let mut seen = Vec::new();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while seen.len() < total && tokio::time::Instant::now() < deadline {
+        let lp: Value = srv
+            .client
+            .get(format!(
+                "{}/events?prefix=proj/&since={cursor}&wait=0",
+                srv.base_url
+            ))
+            .bearer_auth("tok-scoped")
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let events = lp["events"].as_array().unwrap();
+        let next_cursor = lp["cursor"].as_u64().unwrap();
+        if events.is_empty() {
+            assert_eq!(next_cursor, cursor, "empty poll must not advance cursor");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        } else {
+            let last_seq = events.last().unwrap()["seq"].as_u64().unwrap();
+            assert_eq!(next_cursor, last_seq);
+            for ev in events {
+                seen.push(ev["key"].as_str().unwrap().to_owned());
+            }
+            cursor = next_cursor;
+        }
+    }
+    writer.await.unwrap();
+
+    let expected: Vec<String> = (0..total).map(|i| format!("proj/race-{i:02}.md")).collect();
+    assert_eq!(seen, expected);
+}
+
+#[tokio::test]
+async fn write_only_token_does_not_receive_content_or_etag_on_412_or_409() {
+    let srv = spawn_server().await;
+
+    // Admin seeds a secret document under proj/.
+    let resp = srv
+        .client
+        .put(format!("{}/o/proj/secret.md", srv.base_url))
+        .bearer_auth("tok-admin")
+        .body("super secret content")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::CREATED);
+
+    let stale_etag = "\"0000000000000000000000000000000000000000000000000000000000000000\"";
+
+    // PUT If-None-Match: * -> 412 with NO ETag and empty body.
+    let resp = srv
+        .client
+        .put(format!("{}/o/proj/secret.md", srv.base_url))
+        .bearer_auth("tok-write-only")
+        .header("If-None-Match", "*")
+        .body("overwrite")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::PRECONDITION_FAILED);
+    assert!(resp.headers().get("etag").is_none());
+    assert!(resp.bytes().await.unwrap().is_empty());
+
+    // PUT stale If-Match -> 412 with NO ETag and empty body.
+    let resp = srv
+        .client
+        .put(format!("{}/o/proj/secret.md", srv.base_url))
+        .bearer_auth("tok-write-only")
+        .header("If-Match", stale_etag)
+        .body("overwrite")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::PRECONDITION_FAILED);
+    assert!(resp.headers().get("etag").is_none());
+    assert!(resp.bytes().await.unwrap().is_empty());
+
+    // DELETE stale If-Match -> 412 with NO ETag and empty body.
+    let resp = srv
+        .client
+        .delete(format!("{}/o/proj/secret.md", srv.base_url))
+        .bearer_auth("tok-write-only")
+        .header("If-Match", stale_etag)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::PRECONDITION_FAILED);
+    assert!(resp.headers().get("etag").is_none());
+    assert!(resp.bytes().await.unwrap().is_empty());
+
+    // str_replace 0 matches -> 409 with NO ETag and empty body.
+    let resp = srv
+        .client
+        .post(format!("{}/o/proj/secret.md?op=str_replace", srv.base_url))
+        .bearer_auth("tok-write-only")
+        .json(&json!({ "old": "nonexistent", "new": "x" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::CONFLICT);
+    assert!(resp.headers().get("etag").is_none());
+    assert!(resp.bytes().await.unwrap().is_empty());
+
+    // str_replace stale if_match -> 412 with NO ETag and empty body.
+    let resp = srv
+        .client
+        .post(format!("{}/o/proj/secret.md?op=str_replace", srv.base_url))
+        .bearer_auth("tok-write-only")
+        .json(&json!({
+            "old": "super",
+            "new": "x",
+            "if_match": "0000000000000000000000000000000000000000000000000000000000000000"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::PRECONDITION_FAILED);
+    assert!(resp.headers().get("etag").is_none());
+    assert!(resp.bytes().await.unwrap().is_empty());
+
+    // restore with unknown etag -> 404 without leaking content.
+    let resp = srv
+        .client
+        .post(format!("{}/o/proj/secret.md?op=restore", srv.base_url))
+        .bearer_auth("tok-write-only")
+        .json(&json!({
+            "etag": "0000000000000000000000000000000000000000000000000000000000000000"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+    assert!(resp.headers().get("etag").is_none());
+    assert!(!resp.text().await.unwrap().contains("super secret"));
+}
+
+#[tokio::test]
+async fn segment_boundary_prefix_auth_isolates_proj_from_proj2() {
+    let srv = spawn_server().await;
+
+    // Seed both proj/ and proj2/ as admin.
+    srv.client
+        .put(format!("{}/o/proj/ok.md", srv.base_url))
+        .bearer_auth("tok-admin")
+        .body("allowed")
+        .send()
+        .await
+        .unwrap();
+    srv.client
+        .put(format!("{}/o/proj2/secret.md", srv.base_url))
+        .bearer_auth("tok-admin")
+        .body("forbidden")
+        .send()
+        .await
+        .unwrap();
+
+    // Token configured with `read: ["proj"], write: ["proj"]` (no trailing slash).
+    // Read: proj/ok.md allowed, proj2/secret.md forbidden.
+    let resp = srv
+        .client
+        .get(format!("{}/o/proj/ok.md", srv.base_url))
+        .bearer_auth("tok-proj")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+
+    let resp = srv
+        .client
+        .get(format!("{}/o/proj2/secret.md", srv.base_url))
+        .bearer_auth("tok-proj")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+
+    // Write: proj/new.md allowed, proj2/new.md forbidden.
+    let resp = srv
+        .client
+        .put(format!("{}/o/proj/new.md", srv.base_url))
+        .bearer_auth("tok-proj")
+        .body("ok")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::CREATED);
+
+    let resp = srv
+        .client
+        .put(format!("{}/o/proj2/new.md", srv.base_url))
+        .bearer_auth("tok-proj")
+        .body("nope")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+
+    // Append log: /log/proj allowed, /log/proj2 forbidden.
+    let resp = srv
+        .client
+        .post(format!("{}/log/proj", srv.base_url))
+        .bearer_auth("tok-proj")
+        .body("entry")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::CREATED);
+
+    let resp = srv
+        .client
+        .post(format!("{}/log/proj2", srv.base_url))
+        .bearer_auth("tok-proj")
+        .body("entry")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+
+    // List: /o?prefix=proj and /o?prefix= must not include proj2/secret.md.
+    for url in [
+        format!("{}/o?prefix=proj", srv.base_url),
+        format!("{}/o?prefix=", srv.base_url),
+    ] {
+        let list: Vec<Value> = srv
+            .client
+            .get(url)
+            .bearer_auth("tok-proj")
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert!(!list.is_empty());
+        assert!(list.iter().all(|v| {
+            let k = v["key"].as_str().unwrap();
+            k == "proj" || k.starts_with("proj/")
+        }));
+    }
+
+    // Events: /events?prefix=proj2 -> 403; /events?prefix=proj must not leak proj2/ events.
+    let resp = srv
+        .client
+        .get(format!(
+            "{}/events?prefix=proj2&since=0&wait=0",
+            srv.base_url
+        ))
+        .bearer_auth("tok-proj")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+
+    let lp: Value = srv
+        .client
+        .get(format!(
+            "{}/events?prefix=proj&since=0&wait=0",
+            srv.base_url
+        ))
+        .bearer_auth("tok-proj")
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let evs = lp["events"].as_array().unwrap();
+    assert!(!evs.is_empty());
+    assert!(evs.iter().all(|e| {
+        let k = e["key"].as_str().unwrap();
+        k == "proj" || k.starts_with("proj/")
+    }));
+
+    // SSE with prefix=proj must also filter both replay and live events.
+    let sse_resp = srv
+        .client
+        .get(format!("{}/events?prefix=proj&since=0", srv.base_url))
+        .bearer_auth("tok-proj")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(sse_resp.status(), StatusCode::OK);
+    let mut byte_stream = sse_resp.bytes_stream();
+
+    // Write a proj2/ key then a proj/ key; SSE must deliver proj/live.md and never proj2/live.md.
+    srv.client
+        .put(format!("{}/o/proj2/live.md", srv.base_url))
+        .bearer_auth("tok-admin")
+        .body("hidden")
+        .send()
+        .await
+        .unwrap();
+    srv.client
+        .put(format!("{}/o/proj/live.md", srv.base_url))
+        .bearer_auth("tok-admin")
+        .body("visible")
+        .send()
+        .await
+        .unwrap();
+
+    let mut buf = String::new();
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while !buf.contains("proj/live.md") {
+            let chunk = byte_stream.next().await.unwrap().unwrap();
+            buf.push_str(&String::from_utf8_lossy(&chunk));
+        }
+    })
+    .await
+    .expect("timed out waiting for proj/live.md on SSE");
+    assert!(!buf.contains("proj2/"));
+}
+
+#[tokio::test]
+async fn sse_returns_500_when_initial_replay_fails() {
+    let srv = spawn_server().await;
+
+    // Replace events.log with a directory so reading events.log fails with an I/O error.
+    let events_log = srv._dir.path().join("events.log");
+    let _ = std::fs::remove_file(&events_log);
+    std::fs::create_dir(&events_log).unwrap();
+
+    let resp = tokio::time::timeout(
+        Duration::from_secs(3),
+        srv.client
+            .get(format!("{}/events?prefix=&since=0", srv.base_url))
+            .bearer_auth("tok-admin")
+            .send(),
+    )
+    .await
+    .expect("SSE request hung instead of returning 500")
+    .unwrap();
+    assert_eq!(resp.status(), StatusCode::INTERNAL_SERVER_ERROR);
+}
+
+#[tokio::test]
+async fn key_conflict_returns_409() {
+    let srv = spawn_server().await;
+
+    let resp = srv
+        .client
+        .put(format!("{}/o/a", srv.base_url))
+        .bearer_auth("tok-admin")
+        .body("parent")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::CREATED);
+
+    let resp = srv
+        .client
+        .put(format!("{}/o/a/b", srv.base_url))
+        .bearer_auth("tok-admin")
+        .body("child")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::CONFLICT);
 }

@@ -40,6 +40,18 @@ async fn spawn_server() -> TestServer {
                 read: vec!["proj/".into()],
                 write: vec!["proj/drafts/".into()],
             },
+            ResolvedToken {
+                name: "write-only".into(),
+                secret: "tok-write-only".into(),
+                read: vec![],
+                write: vec!["proj/".into()],
+            },
+            ResolvedToken {
+                name: "proj-no-slash".into(),
+                secret: "tok-proj".into(),
+                read: vec!["proj".into()],
+                write: vec!["proj".into()],
+            },
         ],
     });
     let store = Store::open(dir.path()).unwrap();
@@ -305,4 +317,158 @@ async fn mcp_all_tools_conflicts_and_permissions() {
 
     let _ = admin.cancel().await;
     let _ = scoped.cancel().await;
+}
+
+#[tokio::test]
+async fn mcp_write_only_token_conflicts_redact_content_and_etag() {
+    let srv = spawn_server().await;
+
+    let admin_cfg = StreamableHttpClientTransportConfig::with_uri(srv.mcp_url.as_str())
+        .auth_header("tok-admin");
+    let admin = ().serve(StreamableHttpClientTransport::from_config(admin_cfg)).await.unwrap();
+
+    // Seed secret document.
+    let res = admin
+        .call_tool(call_params(
+            "create",
+            json!({ "key": "proj/secret.md", "content": "top secret body\n" }),
+        ))
+        .await
+        .unwrap();
+    assert_ne!(res.is_error, Some(true));
+
+    // Connect with write-only token.
+    let wo_cfg = StreamableHttpClientTransportConfig::with_uri(srv.mcp_url.as_str())
+        .auth_header("tok-write-only");
+    let wo = ().serve(StreamableHttpClientTransport::from_config(wo_cfg)).await.unwrap();
+
+    // 1. create conflict -> error JSON has no etag and no content.
+    let res = wo
+        .call_tool(call_params(
+            "create",
+            json!({ "key": "proj/secret.md", "content": "probe" }),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(res.is_error, Some(true));
+    let txt = first_text(&res);
+    assert!(!txt.contains("top secret"));
+    let v: Value = serde_json::from_str(&txt).unwrap();
+    assert!(v.get("etag").is_none());
+    assert!(v.get("content").is_none());
+
+    // 2. write stale if_match -> error JSON has no etag and no content.
+    let stale = "0".repeat(64);
+    let res = wo
+        .call_tool(call_params(
+            "write",
+            json!({ "key": "proj/secret.md", "content": "probe", "if_match": stale }),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(res.is_error, Some(true));
+    let txt = first_text(&res);
+    assert!(!txt.contains("top secret"));
+    let v: Value = serde_json::from_str(&txt).unwrap();
+    assert!(v.get("etag").is_none());
+    assert!(v.get("content").is_none());
+
+    // 3. str_replace 0 matches -> error JSON has no etag, no content, no count.
+    let res = wo
+        .call_tool(call_params(
+            "str_replace",
+            json!({ "key": "proj/secret.md", "old": "missing", "new": "x" }),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(res.is_error, Some(true));
+    let txt = first_text(&res);
+    assert!(!txt.contains("top secret"));
+    let v: Value = serde_json::from_str(&txt).unwrap();
+    assert!(v.get("etag").is_none());
+    assert!(v.get("content").is_none());
+    assert!(v.get("count").is_none());
+
+    // 4. str_replace stale if_match -> error JSON has no etag and no content.
+    let res = wo
+        .call_tool(call_params(
+            "str_replace",
+            json!({ "key": "proj/secret.md", "old": "top", "new": "x", "if_match": stale }),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(res.is_error, Some(true));
+    let txt = first_text(&res);
+    assert!(!txt.contains("top secret"));
+    let v: Value = serde_json::from_str(&txt).unwrap();
+    assert!(v.get("etag").is_none());
+    assert!(v.get("content").is_none());
+
+    let _ = admin.cancel().await;
+    let _ = wo.cancel().await;
+}
+
+#[tokio::test]
+async fn mcp_segment_boundary_prefix_isolates_proj_from_proj2() {
+    let srv = spawn_server().await;
+
+    let admin_cfg = StreamableHttpClientTransportConfig::with_uri(srv.mcp_url.as_str())
+        .auth_header("tok-admin");
+    let admin = ().serve(StreamableHttpClientTransport::from_config(admin_cfg)).await.unwrap();
+
+    admin
+        .call_tool(call_params(
+            "create",
+            json!({ "key": "proj/ok.md", "content": "ok" }),
+        ))
+        .await
+        .unwrap();
+    admin
+        .call_tool(call_params(
+            "create",
+            json!({ "key": "proj2/secret.md", "content": "secret" }),
+        ))
+        .await
+        .unwrap();
+
+    let proj_cfg =
+        StreamableHttpClientTransportConfig::with_uri(srv.mcp_url.as_str()).auth_header("tok-proj");
+    let proj = ().serve(StreamableHttpClientTransport::from_config(proj_cfg)).await.unwrap();
+
+    // list with prefix "proj" excludes proj2/secret.md.
+    let res = proj
+        .call_tool(call_params("list", json!({ "prefix": "proj" })))
+        .await
+        .unwrap();
+    assert_ne!(res.is_error, Some(true));
+    let list_val: Vec<Value> = serde_json::from_str(&first_text(&res)).unwrap();
+    let keys: Vec<&str> = list_val
+        .iter()
+        .map(|v| v["key"].as_str().unwrap())
+        .collect();
+    assert_eq!(keys, vec!["proj/ok.md"]);
+
+    // read, write, create, append_log under proj2 are denied.
+    for (tool, args) in [
+        ("read", json!({ "key": "proj2/secret.md" })),
+        (
+            "write",
+            json!({ "key": "proj2/secret.md", "content": "nope" }),
+        ),
+        (
+            "create",
+            json!({ "key": "proj2/new.md", "content": "nope" }),
+        ),
+        (
+            "append_log",
+            json!({ "prefix": "proj2", "content": "nope" }),
+        ),
+    ] {
+        let res = proj.call_tool(call_params(tool, args)).await.unwrap();
+        assert_eq!(res.is_error, Some(true), "{tool} on proj2 should fail");
+        assert!(first_text(&res).contains("permission denied"));
+    }
+
+    let _ = admin.cancel().await;
+    let _ = proj.cancel().await;
 }
