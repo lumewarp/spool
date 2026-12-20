@@ -64,13 +64,44 @@ async fn run_serve(config_path: PathBuf) -> Result<(), Box<dyn std::error::Error
     let local_addr = listener.local_addr()?;
     tracing::info!(addr = %local_addr, data_dir = %config.data_dir.display(), "spool listening");
 
-    axum::serve(listener, app)
-        .with_graceful_shutdown(shutdown_signal())
-        .await?;
+    // Graceful shutdown waits for in-flight requests, but event long-polls and
+    // SSE streams (the web UI's live tape, `watch()` clients, MCP streams) can
+    // stay open for a long time or forever. So after the first signal, wait at
+    // most SHUTDOWN_GRACE for them, and exit at once on a second signal.
+    let stopping = Arc::new(tokio::sync::Notify::new());
+    let signalled = stopping.clone();
+    let server = axum::serve(listener, app).with_graceful_shutdown(async move {
+        shutdown_signal().await;
+        tracing::info!(
+            grace_secs = SHUTDOWN_GRACE.as_secs(),
+            "shutting down; waiting for open requests (press Ctrl+C again to exit now)"
+        );
+        signalled.notify_one();
+    });
+    let deadline = async {
+        stopping.notified().await;
+        tokio::select! {
+            () = tokio::time::sleep(SHUTDOWN_GRACE) => {
+                tracing::warn!("open requests did not finish in time; exiting");
+            }
+            () = shutdown_signal() => {
+                tracing::warn!("second signal; exiting without waiting");
+            }
+        }
+    };
 
-    tracing::info!("spool server shut down cleanly");
+    tokio::select! {
+        res = server => {
+            res?;
+            tracing::info!("spool server shut down cleanly");
+        }
+        () = deadline => {}
+    }
     Ok(())
 }
+
+/// How long shutdown waits for open requests (long-polls, streams) to finish.
+const SHUTDOWN_GRACE: std::time::Duration = std::time::Duration::from_secs(5);
 
 async fn shutdown_signal() {
     let ctrl_c = async {
