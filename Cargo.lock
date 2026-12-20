@@ -1876,7 +1876,7 @@ dependencies = [
 
 [[package]]
 name = "spool"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "async-stream",
  "axum",
@@ -1903,7 +1903,7 @@ dependencies = [
 
 [[package]]
 name = "spool-client"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "axum",
  "eventsource-stream",
