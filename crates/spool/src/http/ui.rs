@@ -17,14 +17,17 @@ use axum::routing::get;
 const INDEX_HTML: &str = include_str!("ui/index.html");
 const PREVIEW_JS: &str = include_str!("ui/preview.js");
 const APP_JS: &str = include_str!("ui/app.js");
+const THEME_JS: &str = include_str!("ui/theme.js");
 const APP_CSS: &str = include_str!("ui/app.css");
 const ICON_SVG: &str = include_str!("ui/icon.svg");
+/// Instrument Sans (SIL OFL 1.1, see `ui/OFL-instrument-sans.txt`).
+const FONT_WOFF2: &[u8] = include_bytes!("ui/instrument-sans.woff2");
 
 /// Scripts, styles and fetches only from this origin; images may also use
-/// `blob:` URLs for client-side image previews; no inline code, no framing,
-/// no forms, no plugins.
+/// `blob:` URLs for client-side image previews; fonts from this origin; no
+/// inline code, no framing, no forms, no plugins.
 const CSP: &str = "default-src 'none'; script-src 'self'; style-src 'self'; \
-                   connect-src 'self'; img-src 'self' blob:; base-uri 'none'; \
+                   connect-src 'self'; img-src 'self' blob:; font-src 'self'; base-uri 'none'; \
                    form-action 'none'; frame-ancestors 'none'";
 
 /// Routes for the UI. Generic over state so it can merge into the app router.
@@ -47,6 +50,10 @@ pub fn routes<S: Clone + Send + Sync + 'static>() -> Router<S> {
             get(|| async { asset("text/javascript; charset=utf-8", APP_JS) }),
         )
         .route(
+            "/ui/theme.js",
+            get(|| async { asset("text/javascript; charset=utf-8", THEME_JS) }),
+        )
+        .route(
             "/ui/app.css",
             get(|| async { asset("text/css; charset=utf-8", APP_CSS) }),
         )
@@ -54,9 +61,13 @@ pub fn routes<S: Clone + Send + Sync + 'static>() -> Router<S> {
             "/ui/icon.svg",
             get(|| async { asset("image/svg+xml", ICON_SVG) }),
         )
+        .route(
+            "/ui/instrument-sans.woff2",
+            get(|| async { asset("font/woff2", FONT_WOFF2) }),
+        )
 }
 
-fn asset(content_type: &'static str, body: &'static str) -> Response {
+fn asset(content_type: &'static str, body: impl Into<axum::body::Body>) -> Response {
     (
         [
             (CONTENT_TYPE, HeaderValue::from_static(content_type)),
@@ -66,7 +77,7 @@ fn asset(content_type: &'static str, body: &'static str) -> Response {
             (REFERRER_POLICY, HeaderValue::from_static("no-referrer")),
             (CACHE_CONTROL, HeaderValue::from_static("no-cache")),
         ],
-        body,
+        body.into(),
     )
         .into_response()
 }

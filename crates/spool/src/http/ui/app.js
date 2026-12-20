@@ -5,6 +5,7 @@
 
 const TOKEN_KEY = "spool.token";
 const VIEW_KEY = "spool.view";
+const LAYOUT_KEY = "spool.layout";
 const MAX_EVENTS = 200;
 const MAX_DISPLAY_BYTES = 1024 * 1024;
 const POLL_WAIT_SECONDS = 30;
@@ -77,6 +78,71 @@ function el(tag, props = {}, ...children) {
 function fmtTime(iso) {
   const d = new Date(iso);
   return Number.isNaN(d.getTime()) ? String(iso) : d.toLocaleString();
+}
+
+const RTF = typeof Intl !== "undefined" && Intl.RelativeTimeFormat
+  ? new Intl.RelativeTimeFormat(undefined, { numeric: "auto" })
+  : null;
+const UNITS = [
+  ["year", 31536000],
+  ["month", 2592000],
+  ["week", 604800],
+  ["day", 86400],
+  ["hour", 3600],
+  ["minute", 60],
+];
+
+/** "3 minutes ago", "yesterday"; falls back to the local timestamp. */
+function fmtAgo(iso) {
+  const t = Date.parse(iso);
+  if (Number.isNaN(t)) return String(iso);
+  const secs = (t - Date.now()) / 1000;
+  if (Math.abs(secs) < 45) return "just now";
+  if (!RTF) return fmtTime(iso);
+  for (const [unit, n] of UNITS) {
+    if (Math.abs(secs) >= n || unit === "minute") return RTF.format(Math.round(secs / n), unit);
+  }
+  return fmtTime(iso);
+}
+
+/** Compact age for tree rows: "now", "4m", "3h", "2d", "5w", "1y". */
+function fmtAge(iso) {
+  const t = Date.parse(iso);
+  if (Number.isNaN(t)) return "";
+  const secs = Math.max(0, (Date.now() - t) / 1000);
+  if (secs < 60) return "now";
+  if (secs < 3600) return `${Math.floor(secs / 60)}m`;
+  if (secs < 86400) return `${Math.floor(secs / 3600)}h`;
+  if (secs < 604800) return `${Math.floor(secs / 86400)}d`;
+  if (secs < 31536000) return `${Math.floor(secs / 604800)}w`;
+  return `${Math.floor(secs / 31536000)}y`;
+}
+
+/** "4 minutes later", "3 days later" for the gap between two versions. */
+function fmtGap(ms) {
+  const secs = ms / 1000;
+  for (const [unit, n] of UNITS) {
+    if (secs >= n) {
+      const v = Math.round(secs / n);
+      return `${v} ${unit}${v === 1 ? "" : "s"} later`;
+    }
+  }
+  return "moments later";
+}
+
+/** A span whose text is a relative time, kept fresh by refreshTimes(). */
+function timeEl(iso, kind, cls) {
+  const fmt = kind === "age" ? fmtAge : fmtAgo;
+  const node = el("time", { class: cls, text: fmt(iso), title: fmtTime(iso), attrs: { datetime: iso } });
+  node.dataset.rel = kind;
+  return node;
+}
+
+function refreshTimes() {
+  for (const node of document.querySelectorAll("time[data-rel]")) {
+    const iso = node.getAttribute("datetime");
+    node.textContent = node.dataset.rel === "age" ? fmtAge(iso) : fmtAgo(iso);
+  }
 }
 
 function shortEtag(etag) {
@@ -165,6 +231,12 @@ function fileTooltip(entry) {
   return lines.join("\n");
 }
 
+/** The frontmatter `title`, when it is a non-empty string. */
+function frontmatterTitle(entry) {
+  const t = entry && entry.frontmatter && entry.frontmatter.title;
+  return typeof t === "string" && t.trim() ? t.trim() : "";
+}
+
 function makeIndents(depth) {
   const nodes = [];
   for (let i = 0; i < depth; i++) {
@@ -217,12 +289,19 @@ function renderTree(entries) {
       } else {
         const icon = fileIcon(node.name);
         const isSelected = node.key === state.selected;
+        const docTitle = frontmatterTitle(node.entry);
         const row = el(
           "div",
-          { class: "tree-row tree-file", title: fileTooltip(node.entry) },
+          { class: docTitle ? "tree-row tree-file has-title" : "tree-row tree-file", title: fileTooltip(node.entry) },
           ...makeIndents(depth),
           el("span", { class: `tree-icon ${icon.cls}`, text: icon.label, attrs: { "aria-hidden": "true" } }),
-          el("span", { class: "tree-label", text: node.name }),
+          el(
+            "span",
+            { class: "tree-text" },
+            el("span", { class: "tree-label", text: node.name }),
+            docTitle ? el("span", { class: "tree-sub", text: docTitle }) : null,
+          ),
+          node.entry.updated_at ? timeEl(node.entry.updated_at, "age", "tree-age") : null,
         );
         const li = el(
           "li",
@@ -388,7 +467,7 @@ function showLogin(message) {
   $("login").hidden = false;
   $("app").hidden = true;
   $("logout").hidden = true;
-  $("whoami").textContent = "";
+  $("layout-toggles").hidden = true;
   $("login-error").textContent = message || "";
   $("token").focus();
 }
@@ -421,10 +500,11 @@ async function signIn(token) {
   $("login").hidden = true;
   $("app").hidden = false;
   $("logout").hidden = false;
-  $("whoami").textContent = "read-only";
+  $("layout-toggles").hidden = false;
   applyViewTabUi();
   await loadList();
   openFromHash();
+  if (state.token === token && !state.watch) startWatch();
 }
 
 function signOut(message) {
@@ -443,10 +523,11 @@ function signOut(message) {
   state.folderNodeByPath.clear();
   sessionStorage.removeItem(TOKEN_KEY);
   $("tree").replaceChildren();
-  $("events-list").replaceChildren();
+  clearEvents();
+  $("events-prefix").value = "";
   $("doc-history").replaceChildren();
   $("history-count").textContent = "";
-  $("history-empty").textContent = "Select a document to view history.";
+  $("history-empty").textContent = "No document selected.";
   $("history-empty").hidden = false;
   $("list-status").textContent = "";
   $("doc-preview").replaceChildren();
@@ -482,6 +563,7 @@ async function loadList() {
   renderTree(entries);
   if (state.selected) {
     syncTreeSelection(state.selected, { scroll: false });
+    renderTitle(state.selected);
     if (state.doc && state.doc.key === state.selected) {
       renderMeta(state.doc);
     }
@@ -594,7 +676,12 @@ function renderActiveTab(doc) {
 
 function selectKey(key) {
   history.replaceState(null, "", `#/${encodeKey(key)}`);
-  loadDoc(key);
+  loadDoc(key).then(() => {
+    // Stacked layout: the editor sits below the tree, so bring it into view once it has content.
+    if (state.selected === key && matchMedia("(max-width: 900px)").matches) {
+      $("editor").scrollIntoView({ block: "start" });
+    }
+  });
 }
 
 function openFromHash() {
@@ -617,34 +704,38 @@ function renderBreadcrumb(key) {
     nodes.push(el("span", { class: isLeaf ? "breadcrumb-seg is-leaf" : "breadcrumb-seg", text: seg }));
   });
   $("doc-breadcrumb").replaceChildren(...nodes);
+  renderTitle(key);
+}
+
+function renderTitle(key) {
+  const leaf = key.split("/").pop();
+  $("doc-title").textContent = frontmatterTitle(state.entriesByKey.get(key)) || leaf;
 }
 
 function renderMeta(doc) {
   const items = [];
   const add = (label, value, { mono = false, title = "" } = {}) => {
-    items.push(
-      el(
-        "span",
-        { class: "meta-item" },
-        el("span", { class: "meta-label", text: `${label}:` }),
-        el("span", { class: mono ? "meta-value mono" : "meta-value", text: value, title }),
-      ),
-    );
+    const dd = el("dd", { class: mono ? "meta-value mono" : "meta-value", title });
+    dd.append(value);
+    items.push(el("div", { class: "meta-item" }, el("dt", { class: "meta-label", text: label }), dd));
   };
 
   if (doc.status === 200) {
-    add("etag", shortEtag(doc.etag), { mono: true, title: doc.etag || "" });
-    add("size", fmtBytes(doc.bytes.length));
+    const hist = doc.history || [];
+    const writes = hist.filter((h) => h.etag).length;
+    if (writes) add("Version", writes === 1 ? "1, the only one" : `${writes} of ${writes}`);
     const entry = state.entriesByKey.get(doc.key);
     if (entry && entry.updated_at) {
-      add("updated", fmtTime(entry.updated_at));
+      add("Updated", timeEl(entry.updated_at, "ago", ""));
     }
+    add("Size", fmtBytes(doc.bytes.length));
+    add("ETag", shortEtag(doc.etag), { mono: true, title: doc.etag || "" });
   } else if (doc.status === 404) {
-    add("status", "404 deleted or absent");
+    add("Status", "Deleted or absent");
   } else if (doc.status === 403) {
-    add("status", "403 forbidden");
+    add("Status", "No read access");
   } else if (doc.status) {
-    add("status", `HTTP ${doc.status}`);
+    add("Status", `HTTP ${doc.status}`);
   }
   $("doc-meta").replaceChildren(...items);
 }
@@ -664,6 +755,7 @@ async function loadDoc(key, { scroll = true } = {}) {
   const sameDoc = Boolean(state.doc && state.doc.key === key);
   state.selected = key;
   syncTreeSelection(key, { scroll });
+  markSelectedEvents();
 
   $("doc-empty").hidden = true;
   $("doc-view").hidden = false;
@@ -719,6 +811,7 @@ async function loadDoc(key, { scroll = true } = {}) {
     bytes,
     shown,
     truncated: Boolean(bytes && shown !== bytes),
+    history: hist,
     previewNode: null,
     sourceNode: null,
     previewRendered: false,
@@ -734,85 +827,118 @@ async function loadDoc(key, { scroll = true } = {}) {
     renderActiveTab(doc);
   } else if (resp.status === 404) {
     applyViewTabUi();
-    showDocState(
-      "Document deleted or absent",
-      hist.length
-        ? "This key does not currently exist. Its reflog history is shown in the Records panel."
-        : "This key does not exist.",
-    );
+    showDocState(hist.length ? "Deleted" : "Not found", "");
   } else if (resp.status === 403) {
     applyViewTabUi();
-    showDocState("Not readable with this token", "Your bearer token does not have read access to this key.", {
-      isError: true,
-    });
+    showDocState("No read access", "", { isError: true });
   } else {
     applyViewTabUi();
-    showDocState(`HTTP ${resp.status}`, "The server returned an unexpected error.", { isError: true });
+    showDocState(`HTTP ${resp.status}`, "", { isError: true });
   }
 }
 
 // ---------- history (Records panel) ----------
 
 function renderHistory(entries, currentEtag) {
-  $("history-count").textContent = entries.length ? String(entries.length) : "";
+  const writes = entries.filter((h) => h.etag).length;
+  $("history-count").textContent = entries.length
+    ? `${writes} version${writes === 1 ? "" : "s"}${writes === entries.length ? "" : ` · ${entries.length - writes} deleted`}`
+    : "";
   const list = $("doc-history");
   const empty = $("history-empty");
 
   if (!state.selected) {
-    empty.textContent = "Select a document to view history.";
+    empty.textContent = "No document selected.";
     empty.hidden = false;
     list.replaceChildren();
     return;
   }
   if (!entries.length) {
-    empty.textContent = "No history entries.";
+    empty.textContent = "No history.";
     empty.hidden = false;
     list.replaceChildren();
     return;
   }
 
   empty.hidden = true;
+  // Number writes oldest-first, so v1 is the first version ever written.
+  let n = 0;
+  const numbered = entries.map((h) => ({ ...h, version: h.etag ? ++n : null }));
+
   let markedCurrent = false;
-  const rows = entries
-    .slice()
-    .reverse()
-    .map((h) => {
-      const isPut = Boolean(h.etag);
-      const isCurrent = !markedCurrent && Boolean(currentEtag) && h.etag === currentEtag;
-      if (isCurrent) markedCurrent = true;
-      return el(
-        "li",
-        { class: isCurrent ? "record-row is-current" : "record-row" },
-        el(
-          "div",
-          { class: "record-top" },
-          el("span", { class: isPut ? "op-badge op-put" : "op-badge op-delete", text: isPut ? "put" : "delete" }),
-          el("span", { class: "mono muted", text: `#${h.seq}` }),
-          isCurrent ? el("span", { class: "badge-current", text: "current" }) : null,
-        ),
-        el(
-          "div",
-          { class: "record-sub" },
-          el("span", { class: "mono", title: h.etag || "", text: shortEtag(h.etag) }),
-          el("span", { text: fmtTime(h.at) }),
-        ),
-      );
-    });
+  const newestFirst = numbered.slice().reverse();
+  const rows = newestFirst.map((h, i) => {
+    const isPut = Boolean(h.etag);
+    const isCurrent = !markedCurrent && Boolean(currentEtag) && h.etag === currentEtag;
+    if (isCurrent) markedCurrent = true;
+
+    // Space each knot from the newer one above by the time between them.
+    const newer = newestFirst[i - 1];
+    const gapMs = newer ? Date.parse(newer.at) - Date.parse(h.at) : 0;
+    const gap = !newer || !(gapMs >= 0) ? 0 : gapMs < 60e3 ? 0 : gapMs < 3600e3 ? 1 : gapMs < 86400e3 ? 2 : gapMs < 604800e3 ? 3 : 4;
+
+    const cls = ["knot", isPut ? "is-put" : "is-delete", `gap-${gap}`];
+    if (isCurrent) cls.push("is-current");
+    // A delete cuts the thread: the stretch between a delete and the next write is broken.
+    const older = newestFirst[i + 1];
+    if (older && !older.etag) cls.push("over-cut");
+
+    return el(
+      "li",
+      { class: cls.join(" "), title: `event #${h.seq}${h.etag ? `\netag ${h.etag}` : ""}\n${fmtTime(h.at)}` },
+      el("span", { class: "knot-tail", attrs: { "aria-hidden": "true" } }),
+      gap >= 2 ? el("span", { class: "knot-gap", text: fmtGap(gapMs) }) : null,
+      el(
+        "div",
+        { class: "knot-line" },
+        el("span", { class: "knot-name", text: isPut ? `v${h.version}` : "Deleted" }),
+        isCurrent ? el("span", { class: "knot-current", text: "current" }) : null,
+        timeEl(h.at, "ago", "knot-time"),
+      ),
+      isPut ? el("div", { class: "knot-etag mono", text: shortEtag(h.etag) }) : null,
+    );
+  });
   list.replaceChildren(...rows);
 }
 
-// ---------- events (JSON long-poll; EventSource cannot send headers) ----------
+// ---------- live activity (JSON long-poll; EventSource cannot send headers) ----------
 
-function setWatchUi(watching, status) {
-  $("events-toggle").textContent = watching ? "Stop" : "Watch";
+function watchTitle(prefix, cursor) {
+  const scope = prefix ? `keys under “${prefix}”` : "all keys";
+  return cursor === undefined ? `Watching ${scope}` : `Watching ${scope} · cursor ${cursor}`;
+}
+
+function setWatchUi(watching, status = "", { tooltip = "" } = {}) {
+  // The toggle shows the current state; the tooltip says what a click does.
+  $("events-toggle-text").textContent = watching ? "Live" : "Paused";
+  $("events-toggle").setAttribute("aria-pressed", watching ? "true" : "false");
+  $("events-toggle").title = watching
+    ? "Following new writes as they happen. Click to pause, so the list stops changing."
+    : "Not following new writes. Click to resume.";
   $("events-prefix").disabled = watching;
+
   $("events-status").textContent = status;
+  $("events-status").title = status ? tooltip : "";
+  updateEventsCount();
+}
+
+function updateEventsCount() {
+  const n = $("events-list").children.length;
+  $("events-count").textContent = n ? String(n) : "";
+  const empty = $("events-empty");
+  empty.hidden = n > 0 || !state.watch || $("events-status").textContent !== "";
+  empty.textContent = "No writes yet. New ones appear here.";
+}
+
+function clearEvents() {
+  $("events-list").replaceChildren();
+  updateEventsCount();
 }
 
 function stopWatch() {
   if (state.watch) state.watch.abort.abort();
   state.watch = null;
-  setWatchUi(false, "Not watching.");
+  setWatchUi(false, "Paused. New writes won't appear here until you resume.");
 }
 
 function startWatch() {
@@ -820,7 +946,7 @@ function startWatch() {
   const prefix = $("events-prefix").value;
   const watch = { abort: new AbortController(), prefix };
   state.watch = watch;
-  setWatchUi(true, `Watching ${prefix ? `“${prefix}”` : "all keys"} from now…`);
+  setWatchUi(true, "", { tooltip: watchTitle(prefix) });
   pollLoop(watch);
 }
 
@@ -835,23 +961,38 @@ async function pollLoop(watch) {
       if (resp.status === 403) {
         if (state.watch === watch) {
           state.watch = null;
-          setWatchUi(false, `This token cannot read prefix “${watch.prefix}”. Enter a readable prefix.`);
+          setWatchUi(false, watch.prefix ? `No read access to “${watch.prefix}”` : "Enter a prefix this token can read", {
+            tooltip: "This token cannot read every key; watch a prefix within its read scope (e.g. proj/).",
+          });
         }
         return;
       }
-      if (!resp.ok) throw new HttpError(resp.status, `events: HTTP ${resp.status}`);
+      if (!resp.ok) throw new HttpError(resp.status, `HTTP ${resp.status}`);
       const body = await resp.json();
       if (state.watch !== watch) return;
       cursor = body.cursor;
       backoff = 1000;
-      setWatchUi(true, `Watching ${watch.prefix ? `“${watch.prefix}”` : "all keys"} · cursor ${cursor}`);
+      setWatchUi(true, "", { tooltip: watchTitle(watch.prefix, cursor) });
       if (body.events.length) onEvents(body.events);
     } catch (e) {
       if (state.watch !== watch || e.name === "AbortError" || e.status === 401) return;
-      setWatchUi(true, `${e.message} — retrying in ${Math.round(backoff / 1000)}s`);
+      setWatchUi(true, `Reconnecting in ${Math.round(backoff / 1000)}s…`, { tooltip: e.message });
       await new Promise((r) => setTimeout(r, backoff));
       backoff = Math.min(backoff * 2, 30000);
     }
+  }
+}
+
+function fmtClock(iso) {
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return String(iso);
+  const sameDay = d.toDateString() === new Date().toDateString();
+  return sameDay ? d.toLocaleTimeString() : d.toLocaleString();
+}
+
+function markSelectedEvents() {
+  for (const li of $("events-list").children) {
+    li.classList.toggle("is-selected", li.dataset.key === state.selected);
   }
 }
 
@@ -859,28 +1000,131 @@ function onEvents(events) {
   const list = $("events-list");
   for (const ev of events) {
     const isPut = ev.op === "put";
+    const slash = ev.key.lastIndexOf("/");
     const li = el(
       "li",
-      { class: "record-row is-clickable", title: ev.etag || "" },
+      { class: isPut ? "tape-item is-put is-new" : "tape-item is-delete is-new" },
       el(
-        "div",
-        { class: "record-top" },
-        el("span", { class: isPut ? "op-badge op-put" : "op-badge op-delete", text: ev.op }),
-        el("span", { class: "mono muted", text: `#${ev.seq}` }),
+        "button",
+        {
+          type: "button",
+          class: "tape-chip",
+          title: `${isPut ? "Written" : "Deleted"} ${fmtTime(ev.at)}\n${ev.key}\nevent #${ev.seq}${ev.etag ? `\netag ${ev.etag}` : ""}`,
+        },
+        el("span", { class: "tape-mark", attrs: { "aria-hidden": "true" } }),
+        el("span", { class: "tape-op", text: isPut ? "wrote" : "deleted" }),
+        slash > 0 ? el("span", { class: "tape-dir", text: ev.key.slice(0, slash + 1) }) : null,
+        el("span", { class: "tape-leaf", text: ev.key.slice(slash + 1) }),
+        el("span", { class: "tape-time", text: fmtClock(ev.at) }),
       ),
-      el("div", { class: "record-key", text: ev.key }),
-      el("div", { class: "record-sub" }, el("span", { text: fmtTime(ev.at) })),
     );
-    li.addEventListener("click", () => selectKey(ev.key));
+    li.dataset.key = ev.key;
+    if (ev.key === state.selected) li.classList.add("is-selected");
+    li.firstChild.addEventListener("click", () => selectKey(ev.key));
+    li.addEventListener("animationend", () => li.classList.remove("is-new"), { once: true });
     list.prepend(li);
   }
   while (list.children.length > MAX_EVENTS) list.lastChild.remove();
+  updateEventsCount();
 
   const listPrefix = $("prefix").value;
   if (events.some((ev) => ev.key.startsWith(listPrefix))) scheduleListRefresh();
   if (state.selected && events.some((ev) => ev.key === state.selected)) {
     loadDoc(state.selected, { scroll: false });
   }
+}
+
+// ---------- layout (collapsible side panels) ----------
+
+function loadLayout() {
+  try {
+    const v = JSON.parse(localStorage.getItem(LAYOUT_KEY) || "{}");
+    return { explorer: v.explorer !== false, records: v.records !== false };
+  } catch {
+    return { explorer: true, records: true };
+  }
+}
+
+const layout = loadLayout();
+
+function applyLayout() {
+  $("app").classList.toggle("hide-explorer", !layout.explorer);
+  $("app").classList.toggle("hide-records", !layout.records);
+  $("toggle-explorer").setAttribute("aria-pressed", String(layout.explorer));
+  $("toggle-records").setAttribute("aria-pressed", String(layout.records));
+  $("toggle-explorer").setAttribute("aria-label", layout.explorer ? "Hide explorer" : "Show explorer");
+  $("toggle-records").setAttribute(
+    "aria-label",
+    layout.records ? "Hide history and activity panel" : "Show history and activity panel",
+  );
+}
+
+function togglePane(name, show = !layout[name]) {
+  layout[name] = show;
+  try {
+    localStorage.setItem(LAYOUT_KEY, JSON.stringify(layout));
+  } catch {
+    /* storage unavailable: keep in-memory only */
+  }
+  applyLayout();
+  if (!show) $(name === "explorer" ? "toggle-explorer" : "toggle-records").focus();
+}
+
+// ---------- color theme (system / light / dark) ----------
+// theme.js applies the saved choice before first paint; this keeps the switch in step.
+
+const THEME_KEY = "spool.theme";
+
+function currentTheme() {
+  const t = document.documentElement.dataset.theme;
+  return t === "light" || t === "dark" ? t : "system";
+}
+
+function applyThemeUi() {
+  const theme = currentTheme();
+  for (const btn of document.querySelectorAll("[data-theme-choice]")) {
+    const on = btn.dataset.themeChoice === theme;
+    btn.setAttribute("aria-checked", on ? "true" : "false");
+    btn.tabIndex = on ? 0 : -1;
+  }
+}
+
+function setTheme(theme) {
+  if (theme === "light" || theme === "dark") document.documentElement.dataset.theme = theme;
+  else delete document.documentElement.dataset.theme;
+  try {
+    if (theme === "light" || theme === "dark") localStorage.setItem(THEME_KEY, theme);
+    else localStorage.removeItem(THEME_KEY);
+  } catch {
+    /* storage unavailable: keep for this page only */
+  }
+  applyThemeUi();
+}
+
+function wireThemeSwitch() {
+  const opts = [...document.querySelectorAll("[data-theme-choice]")];
+  for (const btn of opts) {
+    btn.addEventListener("click", () => setTheme(btn.dataset.themeChoice));
+  }
+  // Radio-group keys: arrows move and select, focus follows.
+  $("theme-switch").addEventListener("keydown", (e) => {
+    const step = e.key === "ArrowRight" || e.key === "ArrowDown" ? 1 : e.key === "ArrowLeft" || e.key === "ArrowUp" ? -1 : 0;
+    if (!step) return;
+    e.preventDefault();
+    const i = opts.findIndex((b) => b.dataset.themeChoice === currentTheme());
+    const next = opts[(i + step + opts.length) % opts.length];
+    setTheme(next.dataset.themeChoice);
+    next.focus();
+  });
+  // Another tab changed the theme.
+  window.addEventListener("storage", (e) => {
+    if (e.key !== THEME_KEY) return;
+    const v = e.newValue;
+    if (v === "light" || v === "dark") document.documentElement.dataset.theme = v;
+    else delete document.documentElement.dataset.theme;
+    applyThemeUi();
+  });
+  applyThemeUi();
 }
 
 // ---------- wiring ----------
@@ -901,10 +1145,26 @@ document.addEventListener("DOMContentLoaded", () => {
   $("tab-preview").addEventListener("click", () => setView("preview"));
   $("tab-source").addEventListener("click", () => setView("source"));
   $("events-toggle").addEventListener("click", () => (state.watch ? stopWatch() : startWatch()));
+  $("events-clear").addEventListener("click", clearEvents);
+  $("toggle-explorer").addEventListener("click", () => togglePane("explorer"));
+  $("toggle-records").addEventListener("click", () => togglePane("records"));
+  for (const btn of document.querySelectorAll("[data-collapse]")) {
+    btn.addEventListener("click", () => togglePane(btn.dataset.collapse, false));
+  }
+  document.addEventListener("keydown", (e) => {
+    if (!e.altKey || e.ctrlKey || e.metaKey || $("app").hidden) return;
+    if (e.code === "KeyB") togglePane("explorer");
+    else if (e.code === "KeyJ") togglePane("records");
+    else return;
+    e.preventDefault();
+  });
+  applyLayout();
+  wireThemeSwitch();
   $("events-prefix").addEventListener("keydown", (e) => {
     if (e.key === "Enter" && !state.watch) startWatch();
   });
   window.addEventListener("hashchange", openFromHash);
+  setInterval(refreshTimes, 60e3);
 
   if (state.token) signIn(state.token);
   else showLogin();

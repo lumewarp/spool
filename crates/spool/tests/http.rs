@@ -945,8 +945,10 @@ async fn ui_is_served_without_auth_with_security_headers() {
         ("/ui/", "text/html"),
         ("/ui/preview.js", "text/javascript"),
         ("/ui/app.js", "text/javascript"),
+        ("/ui/theme.js", "text/javascript"),
         ("/ui/app.css", "text/css"),
         ("/ui/icon.svg", "image/svg+xml"),
+        ("/ui/instrument-sans.woff2", "font/woff2"),
     ] {
         let resp = srv
             .client
@@ -963,6 +965,7 @@ async fn ui_is_served_without_auth_with_security_headers() {
         let csp = headers["content-security-policy"].to_str().unwrap();
         assert!(csp.contains("script-src 'self'"), "{path}");
         assert!(csp.contains("img-src 'self' blob:"), "{path}");
+        assert!(csp.contains("font-src 'self'"), "{path}");
         assert!(!csp.contains("unsafe-inline"), "{path}");
         assert!(csp.contains("frame-ancestors 'none'"), "{path}");
         assert_eq!(headers["x-content-type-options"], "nosniff");

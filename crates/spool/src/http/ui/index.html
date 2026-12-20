@@ -6,92 +6,106 @@
 <meta name="referrer" content="no-referrer">
 <title>spool</title>
 <link rel="icon" type="image/svg+xml" href="/ui/icon.svg">
+<script src="/ui/theme.js"></script>
+<link rel="preload" href="/ui/instrument-sans.woff2" as="font" type="font/woff2" crossorigin>
 <link rel="stylesheet" href="/ui/app.css">
 <script src="/ui/preview.js" defer></script>
 <script src="/ui/app.js" defer></script>
 </head>
 <body>
 <header class="topbar">
-  <h1><img class="brand-icon" src="/ui/icon.svg" alt="" width="20" height="20">spool</h1>
-  <span id="whoami" class="muted"></span>
-  <button id="logout" type="button" hidden>Sign out</button>
+  <h1 class="brand"><img class="brand-icon" src="/ui/icon.svg" alt="" width="18" height="18">spool</h1>
+  <div id="theme-switch" class="theme-switch" role="radiogroup" aria-label="Color theme">
+    <button class="theme-opt" type="button" role="radio" data-theme-choice="system" aria-checked="true" title="Follow the system setting" aria-label="System theme"><svg viewBox="0 0 16 16" width="15" height="15" aria-hidden="true"><rect x="2" y="3" width="12" height="8.5" rx="1.5" fill="none" stroke="currentColor" stroke-width="1.3"/><path d="M6 14h4M8 11.5V14" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="round"/></svg></button>
+    <button class="theme-opt" type="button" role="radio" data-theme-choice="light" aria-checked="false" title="Light" aria-label="Light theme"><svg viewBox="0 0 16 16" width="15" height="15" aria-hidden="true"><circle cx="8" cy="8" r="3" fill="none" stroke="currentColor" stroke-width="1.3"/><path d="M8 1.5v1.6M8 12.9v1.6M1.5 8h1.6M12.9 8h1.6M3.4 3.4l1.1 1.1M11.5 11.5l1.1 1.1M3.4 12.6l1.1-1.1M11.5 4.5l1.1-1.1" stroke="currentColor" stroke-width="1.3" stroke-linecap="round"/></svg></button>
+    <button class="theme-opt" type="button" role="radio" data-theme-choice="dark" aria-checked="false" title="Dark" aria-label="Dark theme"><svg viewBox="0 0 16 16" width="15" height="15" aria-hidden="true"><path d="M13.2 9.8A5.5 5.5 0 0 1 6.2 2.8a5.5 5.5 0 1 0 7 7Z" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linejoin="round"/></svg></button>
+  </div>
+  <div id="layout-toggles" class="layout-toggles" hidden>
+    <button id="toggle-explorer" class="icon-btn" type="button" aria-controls="explorer" aria-pressed="true" title="Documents (Alt+B)"><svg viewBox="0 0 16 16" width="16" height="16" aria-hidden="true"><rect x="1.5" y="2.5" width="13" height="11" rx="1.5" fill="none" stroke="currentColor"/><rect x="2" y="3" width="4" height="10" fill="currentColor" class="pane-icon-fill"/></svg></button>
+    <button id="toggle-records" class="icon-btn" type="button" aria-controls="records" aria-pressed="true" title="History (Alt+J)"><svg viewBox="0 0 16 16" width="16" height="16" aria-hidden="true"><rect x="1.5" y="2.5" width="13" height="11" rx="1.5" fill="none" stroke="currentColor"/><rect x="10" y="3" width="4" height="10" fill="currentColor" class="pane-icon-fill"/></svg></button>
+  </div>
+  <button id="logout" class="quiet-btn" type="button" hidden>Sign out</button>
 </header>
 
-<section id="login" hidden>
-  <h2>Sign in</h2>
-  <p class="muted">Paste a bearer token from your spool configuration. It is kept in this tab's session storage only and sent as an <code>Authorization</code> header to this server. This page is read-only.</p>
-  <div class="row">
-    <input id="token" type="password" autocomplete="off" spellcheck="false" placeholder="token">
-    <button id="login-btn" type="button">Open</button>
+<section id="login" class="login" hidden>
+  <h2 class="login-title">Open your store</h2>
+  <p class="login-lede">Paste a bearer token from your spool config. You'll see exactly what it can read, and nothing here can change a document.</p>
+  <div class="login-row">
+    <input id="token" type="password" autocomplete="off" spellcheck="false" placeholder="Bearer token" aria-label="Bearer token" title="Kept in this tab's session storage and sent as an Authorization header to this server only.">
+    <button id="login-btn" class="solid-btn" type="button">Open</button>
   </div>
   <p id="login-error" class="error" role="alert"></p>
 </section>
 
 <main id="app" hidden>
-  <aside id="explorer" class="pane pane-explorer" aria-label="Explorer">
-    <div class="pane-header">
-      <span class="pane-title">EXPLORER</span>
-    </div>
-    <div class="explorer-toolbar row">
-      <input id="prefix" type="search" spellcheck="false" placeholder="prefix filter…" aria-label="Key prefix filter">
-      <button id="refresh" type="button" title="Reload list">Reload</button>
-    </div>
-    <div class="explorer-tree-wrap">
-      <ul id="tree" class="tree" role="tree" aria-label="Documents"></ul>
-    </div>
-    <div class="explorer-footer">
-      <span id="list-status" class="muted"></span>
-    </div>
-  </aside>
+  <div class="workbench">
+    <aside id="explorer" class="pane pane-explorer" aria-label="Documents">
+      <div class="explorer-head">
+        <input id="prefix" type="search" spellcheck="false" placeholder="Filter by key prefix" aria-label="Filter by key prefix">
+        <button id="refresh" class="icon-btn" type="button" title="Reload list" aria-label="Reload list"><svg viewBox="0 0 16 16" width="15" height="15" aria-hidden="true"><path d="M13 8a5 5 0 1 1-1.6-3.7M13 2.5v3h-3" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/></svg></button>
+        <button class="icon-btn pane-collapse" type="button" data-collapse="explorer" title="Hide documents (Alt+B)" aria-label="Hide documents"><svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true"><path d="M10 3.5 5.5 8l4.5 4.5" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/></svg></button>
+      </div>
+      <div class="explorer-tree-wrap">
+        <ul id="tree" class="tree" role="tree" aria-label="Documents"></ul>
+      </div>
+      <div class="explorer-footer">
+        <span id="list-status" class="muted"></span>
+      </div>
+    </aside>
 
-  <section id="editor" class="pane pane-editor" aria-label="Editor">
-    <div id="doc-empty" class="editor-empty">
-      <p class="muted">Select a document from the explorer.</p>
-    </div>
+    <section id="editor" class="pane pane-editor" aria-label="Document">
+      <div id="doc-empty" class="editor-empty">
+        <p class="empty-title">Pick a document</p>
+        <p class="muted">Its versions appear on the thread to the right; new writes arrive on the tape below.</p>
+      </div>
 
-    <div id="doc-view" class="editor-view" hidden>
-      <div class="editor-header">
-        <nav id="doc-breadcrumb" class="breadcrumb" aria-label="Document path"></nav>
-        <div class="tabs" role="tablist" aria-label="Document view">
-          <button id="tab-preview" class="tab" type="button" role="tab" aria-selected="true" aria-controls="doc-preview">Preview</button>
-          <button id="tab-source" class="tab" type="button" role="tab" aria-selected="false" aria-controls="doc-source">Source</button>
+      <div id="doc-view" class="editor-view" hidden>
+        <div class="doc-head">
+          <nav id="doc-breadcrumb" class="breadcrumb" aria-label="Document key"></nav>
+          <div class="doc-titlebar">
+            <h2 id="doc-title" class="doc-title"></h2>
+            <div class="tabs" role="tablist" aria-label="Document view">
+              <button id="tab-preview" class="tab" type="button" role="tab" aria-selected="true" aria-controls="doc-preview">Preview</button>
+              <button id="tab-source" class="tab" type="button" role="tab" aria-selected="false" aria-controls="doc-source">Source</button>
+            </div>
+          </div>
+          <dl id="doc-meta" class="doc-meta"></dl>
+        </div>
+        <div id="doc-body" class="editor-body">
+          <div id="doc-state" class="doc-state" hidden></div>
+          <div id="doc-preview" class="doc-panel" role="tabpanel" aria-labelledby="tab-preview"></div>
+          <div id="doc-source" class="doc-panel" role="tabpanel" aria-labelledby="tab-source" hidden></div>
         </div>
       </div>
-      <div id="doc-meta" class="doc-meta"></div>
-      <div id="doc-body" class="editor-body">
-        <div id="doc-state" class="doc-state" hidden></div>
-        <div id="doc-preview" class="doc-panel" role="tabpanel" aria-labelledby="tab-preview"></div>
-        <div id="doc-source" class="doc-panel" role="tabpanel" aria-labelledby="tab-source" hidden></div>
+    </section>
+
+    <aside id="records" class="pane pane-records" aria-label="History">
+      <div class="rail-head">
+        <h2 class="rail-title" title="Every version of the selected document, newest first. Spacing follows the time between writes.">History</h2>
+        <span id="history-count" class="rail-count"></span>
+        <button class="icon-btn pane-collapse" type="button" data-collapse="records" title="Hide history (Alt+J)" aria-label="Hide history"><svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true"><path d="M6 3.5 10.5 8 6 12.5" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/></svg></button>
       </div>
+      <div class="rail-body">
+        <p id="history-empty" class="muted rail-empty">No document selected.</p>
+        <ol id="doc-history" class="thread"></ol>
+      </div>
+    </aside>
+  </div>
+
+  <footer id="tape" class="tape" aria-label="Live writes">
+    <div class="tape-controls">
+      <span class="tape-label" id="tape-label" title="Writes and deletes on keys this token can read, newest first. Click one to open it.">Writes</span>
+      <button id="events-toggle" class="tape-toggle" type="button" aria-pressed="false" aria-describedby="tape-label"><span id="events-live" class="live-dot" aria-hidden="true"></span><span id="events-toggle-text">Paused</span></button>
+      <input id="events-prefix" type="search" spellcheck="false" placeholder="All keys" title="Only follow writes under this key prefix (blank = all keys). Set it while paused." aria-label="Only follow writes under this key prefix">
+      <span id="events-count" class="tape-count" title="Writes on the tape"></span>
+      <button id="events-clear" class="icon-btn" type="button" title="Clear the tape" aria-label="Clear the tape"><svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true"><path d="M4 4l8 8M12 4l-8 8" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/></svg></button>
     </div>
-  </section>
-
-  <aside id="records" class="pane pane-records" aria-label="Records">
-    <details id="history-section" class="records-section" open>
-      <summary class="records-summary">
-        <span class="records-title">History</span>
-        <span id="history-count" class="count-badge"></span>
-      </summary>
-      <div class="records-body">
-        <p id="history-empty" class="muted records-empty">Select a document to view history.</p>
-        <ol id="doc-history" class="records-list"></ol>
-      </div>
-    </details>
-
-    <details id="events-section" class="records-section" open>
-      <summary class="records-summary">
-        <span class="records-title">Events</span>
-      </summary>
-      <div class="records-body">
-        <div class="row">
-          <input id="events-prefix" type="search" spellcheck="false" placeholder="event prefix" aria-label="Event prefix">
-          <button id="events-toggle" type="button">Watch</button>
-        </div>
-        <p id="events-status" class="muted records-status">Not watching.</p>
-        <ol id="events-list" class="records-list" reversed></ol>
-      </div>
-    </details>
-  </aside>
+    <div class="tape-track">
+      <p id="events-status" class="tape-note"></p>
+      <p id="events-empty" class="tape-note" hidden></p>
+      <ol id="events-list" class="tape-list"></ol>
+    </div>
+  </footer>
 </main>
 </body>
 </html>
